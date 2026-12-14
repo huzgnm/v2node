@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -15,9 +16,12 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 		reportmin = c.info.Common.BaseConfig.NodeReportMinTraffic
 		devicemin = c.info.Common.BaseConfig.DeviceOnlineMinTraffic
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, reportmin)
 	if len(userTraffic) > 0 {
-		err = c.apiClient.ReportUserTraffic(ctx, userTraffic)
+		err = sendTraffic(ctx, c.apiClient, userTraffic)
 		if err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
@@ -32,6 +36,9 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if onlineDevice, err := c.limiter.GetOnlineDevice(); err != nil {
 		log.WithFields(log.Fields{
 			"tag": c.tag,
@@ -72,6 +79,26 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 	}
 
 	return nil
+}
+
+// The counters have already been drained. Give an in-flight POST a short
+// grace period on reload, keeping its original deadline and avoiding a replay.
+func sendTraffic(ctx context.Context, client *panel.Client, batch []panel.UserTraffic) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(5 * time.Minute)
+	}
+	sendCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-sendCtx.Done():
+		case <-time.After(5 * time.Second):
+			cancel()
+		}
+	})
+	defer stop()
+	return client.ReportUserTraffic(sendCtx, batch)
 }
 
 func compareUserList(old, new []panel.UserInfo) (deleted, added, modified []panel.UserInfo) {

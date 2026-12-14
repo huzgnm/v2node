@@ -17,11 +17,41 @@ The installer downloads a published release from `huzgnm/v2node`. Changes on
 Use the install command from the MosVPN panel for per-node reporting.
 Running it again merges by `NodeID` and preserves other nodes.
 
+## Logging on small VPS instances
+
+New configs and configs without a log section default to `"Level": "none"`
+and `"Access": "none"`. This disables agent and Xray logs. Existing explicit
+file logging is preserved. To disable it, set the JSON `Log` object to
+`{"Level":"none","Output":"","Access":"none"}`. The panel still receives
+heartbeats and traffic reports.
+
+The installer sends service stdout and stderr to `null` on new installs and
+when upgrading its unmodified systemd template. It preserves custom units and
+drop-ins. A binary-only update leaves the service unit unchanged. Check
+`v2node status` for service health. To troubleshoot temporarily, set the log
+level to `warning` with an empty `Output` and use `systemctl edit v2node` to
+add the following settings.
+
+```ini
+[Service]
+StandardOutput=journal
+StandardError=journal
+```
+
+Restart the service for unit changes to take effect. After debugging, remove
+those two overrides, restore `Level` to `none` and restart the service.
+Systemd can still record service lifecycle events.
+
 By default, low-disk cleanup covers v2node log files and update leftovers.
-For dedicated hosts, set `V2NODE_MANAGE_HOST_LOGS=1` in the service environment
+For dedicated hosts, set `Environment=V2NODE_MANAGE_HOST_LOGS=1` under
+`[Service]` in a drop-in created with `systemctl edit v2node`
 to also configure journald limits and rsyslog filtering, and allow journal
 vacuuming and package cache cleanup if space is still low. Existing system
 settings from earlier installations are left in place.
+
+An explicit `"Nodes": []` stops all listeners and keeps the process idle.
+With file watching enabled, adding nodes resumes service. A missing or invalid
+node list is rejected during reload.
 
 ## 构建
 ``` bash

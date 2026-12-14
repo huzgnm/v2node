@@ -35,6 +35,7 @@ func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
 	if c.RetryCount != nil {
 		retryCount = *c.RetryCount
 	}
+	client.SetLogger(logrus.StandardLogger())
 	client.SetRetryCount(retryCount)
 	client.SetHeader("User-Agent", fmt.Sprintf("v2node go-resty/%s (https://github.com/go-resty/resty)", resty.Version))
 	if c.Timeout > 0 {

@@ -3,11 +3,11 @@
 set -eu
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
-mkdir -p "$root/usr/local/v2node" "$root/usr/bin" "$root/pkg"
+mkdir -p "$root/etc/systemd/system" "$root/usr/local/v2node" "$root/usr/bin" "$root/pkg"
 script_dir=$(cd "$(dirname "$0")" && pwd)
 sed -n '/^VERSION_ARG=/,/^arch=$(uname -m)/p; /^check_status() {/,/^install_v2node() {/p' "$script_dir/install.sh" |
     sed -e '/^install_v2node() {/d' -e "s|/usr/local/v2node|$root/usr/local/v2node|g" \
-        -e "s|/etc/v2node|$root/etc/v2node|g" -e "s|/usr/bin/v2node|$root/usr/bin/v2node|g" > "$root/helpers"
+        -e "s|/etc/systemd/system|$root/etc/systemd/system|g" -e "s|/etc/v2node|$root/etc/v2node|g" -e "s|/usr/bin/v2node|$root/usr/bin/v2node|g" > "$root/helpers"
 source "$root/helpers"
 release=debian
 arch=64
@@ -47,3 +47,22 @@ parse_args --api-host https://example.com --node-id 10 --api-key test
 sleep() { :; }
 systemctl() { [[ $1 == restart ]]; }
 if restart_and_check 2>/dev/null; then exit 1; fi
+
+unit="$root/etc/systemd/system/v2node.service"
+install_systemd_unit
+grep -qx 'StandardOutput=null' "$unit"
+grep -qx 'StandardError=null' "$unit"
+if grep -q 'V2NODE_MANAGE_HOST_LOGS=1' "$unit"; then exit 1; fi
+cp "$unit" "$root/quiet"
+sed '/^StandardOutput=/d; /^StandardError=/d' "$root/quiet" > "$unit"
+install_systemd_unit
+cmp "$unit" "$root/quiet"
+sed '/^StandardOutput=/d; /^StandardError=/d; /^ExecStart=/a\
+Environment=V2NODE_MANAGE_HOST_LOGS=1
+' "$root/quiet" > "$unit"
+cp "$unit" "$root/custom"
+mkdir -p "$unit.d"
+printf '[Service]\nStandardOutput=journal\n' > "$unit.d/debug.conf"
+install_systemd_unit
+cmp "$unit" "$root/custom"
+grep -qx 'StandardOutput=journal' "$unit.d/debug.conf"

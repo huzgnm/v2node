@@ -238,7 +238,7 @@ restart_and_check() {
     fi
     sleep 2
     if ! check_status; then
-        echo "v2node failed to start. Check v2node log." >&2
+        echo "v2node failed to start. Check v2node status and the config. Logging is off by default." >&2
         return 1
     fi
     echo "v2node started"
@@ -277,6 +277,43 @@ install_release() (
     mv -f "$stage/v2node" /usr/local/v2node/v2node || exit 1
 )
 
+# Keep operator changes and drop-ins on updates. Only migrate an exact
+# copy of the previous installer template to the quiet defaults.
+install_systemd_unit() (
+    local unit=/etc/systemd/system/v2node.service tmp
+    tmp=$(mktemp "${unit}.XXXXXX") || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    cat > "$tmp" <<'EOF' || exit 1
+[Unit]
+Description=v2node Service
+After=network.target nss-lookup.target
+Wants=network.target
+
+[Service]
+User=root
+Group=root
+Type=simple
+LimitAS=infinity
+LimitRSS=infinity
+LimitCORE=infinity
+LimitNOFILE=999999
+WorkingDirectory=/usr/local/v2node/
+ExecStart=/usr/local/v2node/v2node server
+StandardOutput=null
+StandardError=null
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    if [[ -L "$unit" ]]; then exit 0; fi
+    if [[ -e "$unit" ]] && ! sed '/^StandardOutput=null$/d; /^StandardError=null$/d' "$tmp" | cmp -s - "$unit"; then
+        exit 0
+    fi
+    chmod 644 "$tmp" && mv -f "$tmp" "$unit"
+)
+
 install_v2node() {
     install_release "$1" || { echo "Failed to install v2node release" >&2; return 1; }
     enable_bbr
@@ -301,28 +338,7 @@ EOF
         chmod +x /etc/init.d/v2node || return 1
         rc-update add v2node default || return 1
     else
-        cat <<EOF > /etc/systemd/system/v2node.service || return 1
-[Unit]
-Description=v2node Service
-After=network.target nss-lookup.target
-Wants=network.target
-
-[Service]
-User=root
-Group=root
-Type=simple
-LimitAS=infinity
-LimitRSS=infinity
-LimitCORE=infinity
-LimitNOFILE=999999
-WorkingDirectory=/usr/local/v2node/
-ExecStart=/usr/local/v2node/v2node server
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        install_systemd_unit || return 1
         systemctl daemon-reload || return 1
         systemctl enable v2node || return 1
     fi
