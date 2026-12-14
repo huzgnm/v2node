@@ -11,8 +11,8 @@ import (
 )
 
 type ManagedWriter struct {
-	writer  buf.Writer
-	manager *LinkManager
+	writer buf.Writer
+	link   *trackedLink
 }
 
 func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -20,13 +20,18 @@ func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *ManagedWriter) Close() error {
-	w.manager.RemoveWriter(w)
+	w.link.remove()
 	return common.Close(w.writer)
+}
+
+type trackedLink struct {
+	manager *LinkManager
+	stop    func()
 }
 
 type LinkManager struct {
 	user   *protocol.MemoryUser
-	links  map[*ManagedWriter]buf.Reader
+	links  map[*trackedLink]struct{}
 	mu     sync.RWMutex
 	closed bool
 }
@@ -61,30 +66,40 @@ func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writ
 	if !needsLinkTracking(user) {
 		return writer, true
 	}
+	link := d.track(user, func() {
+		common.Close(writer)
+		common.Interrupt(reader)
+	})
+	if link == nil {
+		return writer, false
+	}
+	return &ManagedWriter{writer: writer, link: link}, true
+}
+
+func (d *DefaultDispatcher) track(user *protocol.MemoryUser, stop func()) *trackedLink {
 	value, ok := d.linkManagers.Load(user.Email)
 	if !ok {
-		return writer, false
+		return nil
 	}
 	manager := value.(*LinkManager)
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if manager.closed || manager.user != user {
-		return writer, false
+		return nil
 	}
 	if manager.links == nil {
-		manager.links = make(map[*ManagedWriter]buf.Reader)
+		manager.links = make(map[*trackedLink]struct{})
 	}
-	managed := &ManagedWriter{writer: writer, manager: manager}
-	manager.links[managed] = reader
-	return managed, true
+	link := &trackedLink{manager: manager, stop: stop}
+	manager.links[link] = struct{}{}
+	return link
 }
 
-func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
+func (link *trackedLink) remove() {
+	m := link.manager
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !m.closed {
-		delete(m.links, writer)
-	}
+	delete(m.links, link)
+	m.mu.Unlock()
 }
 
 func (m *LinkManager) CloseAll() {
@@ -99,8 +114,7 @@ func (m *LinkManager) CloseAll() {
 	m.links = nil
 	m.mu.Unlock()
 
-	for w, r := range links {
-		common.Close(w.writer)
-		common.Interrupt(r)
+	for link := range links {
+		link.stop()
 	}
 }

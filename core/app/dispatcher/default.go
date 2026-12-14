@@ -367,13 +367,20 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, outbound.Writer, outbound.Reader)
-		if !active {
-			common.Close(outbound.Writer)
-			common.Interrupt(outbound.Reader)
-			return errors.New("user removed")
+		if needsLinkTracking(user) {
+			// TUIC hands us non-owning buffers. Cancel this synchronous
+			// dispatch so the inbound worker returns and closes its stream.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			link := d.track(user, cancel)
+			if link == nil {
+				common.Close(outbound.Writer)
+				common.Interrupt(outbound.Reader)
+				return errors.New("user removed")
+			}
+			defer link.remove()
 		}
-		outbound.Writer = writer
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
 			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
