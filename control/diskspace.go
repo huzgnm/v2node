@@ -3,9 +3,10 @@ package control
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 	log "github.com/sirupsen/logrus"
@@ -33,9 +34,7 @@ var (
 		return u.Free, nil
 	}
 	vacuumJournal = func() {
-		if path, err := exec.LookPath("journalctl"); err == nil {
-			_ = exec.Command(path, "--vacuum-size="+journalKeep).Run()
-		}
+		run(20*time.Second, "journalctl", "--vacuum-size="+journalKeep)
 	}
 	tempRoots = func() []string { return []string{os.TempDir(), "/tmp", "/var/tmp"} }
 )
@@ -85,45 +84,41 @@ func (c *cleanup) String() string {
 	return fmt.Sprintf("cleaned %d MB: %s", c.total/mb, strings.Join(c.parts, ", "))
 }
 
-// removeLeftovers deletes what earlier updates of this agent left behind and
-// nothing else: v2node-update* temp dirs, the .update work dir next to the
-// binary and a half-staged <binary>.new.
+// Older versions staged a release in a numbered directory under the OS
+// temp directory. Never recursively remove a matching directory or an
+// unrelated .update directory next to a shared installation.
 func removeLeftovers(target string, c *cleanup) {
-	var paths []string
-	seen := map[string]bool{}
+	var freed uint64
+	removeFile := func(path string) {
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode().IsRegular() && os.Remove(path) == nil {
+			freed += uint64(info.Size())
+		}
+	}
+	removeDir := func(dir string) {
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return
+		}
+		removeFile(filepath.Join(dir, "release.zip"))
+		removeFile(filepath.Join(dir, "v2node"))
+		_ = os.Remove(dir) // only succeeds if empty
+	}
 	for _, root := range tempRoots() {
 		matches, _ := filepath.Glob(filepath.Join(root, "v2node-update*"))
-		paths = append(paths, matches...)
-	}
-	paths = append(paths, updateWorkDir(target), target+".new")
-
-	var freed uint64
-	for _, p := range paths {
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
-		}
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		size := sizeOf(p)
-		if size == 0 {
-			if _, err := os.Lstat(p); err != nil {
-				continue
+		for _, dir := range matches {
+			suffix := strings.TrimPrefix(filepath.Base(dir), "v2node-update")
+			if _, err := strconv.ParseUint(suffix, 10, 32); err == nil {
+				removeDir(dir)
 			}
 		}
-		if err := os.RemoveAll(p); err != nil {
-			log.WithField("path", p).Warn("control: could not remove update leftover")
-			continue
-		}
-		freed += size
 	}
+	removeDir(updateWorkDir(target))
+	removeFile(target + ".new")
 	c.add("old update files", freed)
 }
 
 // roomMaker frees space when a write would not fit, at most once per update:
-// first this agent's own log files, then the journal, then system logs and
-// the package cache.
+// first the agent's own logs, then optional host maintenance.
 type roomMaker struct {
 	configPath string
 	cleaned    cleanup
@@ -142,7 +137,10 @@ func (r *roomMaker) ensure(dir string, need uint64) error {
 	}
 	if !r.tried {
 		r.tried = true
-		freeLogs(r.configPath, dir, &r.cleaned)
+		freeLogs(r.configPath, dir, &r.cleaned, func() bool {
+			after, err := freeBytes(dir)
+			return err == nil && after < need
+		})
 		if after, err := freeBytes(dir); err == nil {
 			free = after
 		}
@@ -156,11 +154,10 @@ func (r *roomMaker) ensure(dir string, need uint64) error {
 // freeLogs empties the log files named in this agent's own config and
 // vacuums the journal, which is where the logs go by default. Files are
 // truncated, not removed, so the running process keeps writing to them.
-func freeLogs(configPath, dir string, c *cleanup) {
-	before, _ := freeBytes(dir)
+func freeLogs(configPath, dir string, c *cleanup, stillLow func() bool) {
 	var own uint64
 	for _, p := range ownLogFiles(configPath) {
-		info, err := os.Stat(p)
+		info, err := os.Lstat(p)
 		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 			continue
 		}
@@ -171,11 +168,22 @@ func freeLogs(configPath, dir string, c *cleanup) {
 		own += uint64(info.Size())
 	}
 	c.add("v2node logs", own)
-	vacuumJournal()
-	if after, err := freeBytes(dir); err == nil && after > before+own {
-		c.add("journal", after-before-own)
+	if !manageHostLogs() || !stillLow() {
+		return
 	}
-	freeSystemLogs(dir, c)
+	before, err := freeBytes(dir)
+	vacuumJournal()
+	if after, statErr := freeBytes(dir); err == nil && statErr == nil && after > before {
+		c.add("journal", after-before)
+	}
+	if !stillLow() {
+		return
+	}
+	before, err = freeBytes(dir)
+	cleanPackages()
+	if after, statErr := freeBytes(dir); err == nil && statErr == nil && after > before {
+		c.add("package cache", after-before)
+	}
 }
 
 // ownLogFiles lists the Log.Output and Log.Access files from the agent's
@@ -206,9 +214,8 @@ const autoCleanUsage = 0.95
 const maxNotice = 200
 
 // FreeSpaceIfLow cleans up when the disk holding the agent is nearly full:
-// leftovers of earlier updates, this agent's log files, the journal, rotated
-// and oversized system logs and the package cache. If the disk is still
-// nearly full it names what fills it. Returns what was done, or "".
+// first update leftovers and agent logs, then optional host maintenance.
+// If the disk is still nearly full it names what fills it.
 func FreeSpaceIfLow(configPath string) string {
 	target, err := executablePath()
 	if err != nil {
@@ -224,9 +231,15 @@ func FreeSpaceIfLow(configPath string) string {
 	}
 	var c cleanup
 	removeLeftovers(target, &c)
-	freeLogs(configPath, dir, &c)
+	stillLow := func() bool {
+		after, err := usedFraction(dir)
+		return err == nil && after >= autoCleanUsage
+	}
+	if stillLow() {
+		freeLogs(configPath, dir, &c, stillLow)
+	}
 	big := ""
-	if after, err := usedFraction(dir); err == nil && after >= autoCleanUsage {
+	if stillLow() {
 		big = biggestDirsFunc(dir, 3)
 	}
 	note := formatNotice(used, dir, big, c.String())
@@ -265,15 +278,4 @@ var usedFraction = func(path string) (float64, error) {
 // room.
 func updateWorkDir(target string) string {
 	return filepath.Join(filepath.Dir(target), ".update")
-}
-
-func sizeOf(path string) uint64 {
-	var total uint64
-	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			total += uint64(info.Size())
-		}
-		return nil
-	})
-	return total
 }

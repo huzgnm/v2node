@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -26,7 +27,7 @@ var (
 var serverCommand = cobra.Command{
 	Use:   "server",
 	Short: "Run v2node server",
-	Run:   serverHandle,
+	RunE:  serverHandle,
 	Args:  cobra.NoArgs,
 }
 
@@ -40,7 +41,7 @@ func init() {
 	command.AddCommand(&serverCommand)
 }
 
-func serverHandle(_ *cobra.Command, _ []string) {
+func serverHandle(_ *cobra.Command, _ []string) error {
 	showVersion()
 	c := conf.New()
 	err := c.LoadFromPath(config)
@@ -50,26 +51,12 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		PadLevelText:     false,
 	})
 	if err != nil {
-		log.WithField("err", err).Error("Load config file failed")
-		return
+		return fmt.Errorf("Load config file failed: %w", err)
 	}
-	switch c.LogConfig.Level {
-	case "debug":
-		log.SetLevel(log.DebugLevel)
-	case "info":
-		log.SetLevel(log.InfoLevel)
-	case "warn", "warning":
-		log.SetLevel(log.WarnLevel)
-	case "error":
-		log.SetLevel(log.ErrorLevel)
+	if len(c.NodeConfigs) == 0 {
+		return fmt.Errorf("no nodes in %s", config)
 	}
-	if c.LogConfig.Output != "" {
-		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			log.WithField("err", err).Error("Open log file failed, using stdout instead")
-		}
-		log.SetOutput(f)
-	}
+	configureLog(c)
 	// Enable pprof if configured
 	if c.PprofPort != 0 {
 		go func() {
@@ -84,8 +71,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	//get node info
 	nodes, err := node.New(c.NodeConfigs)
 	if err != nil {
-		log.WithField("err", err).Error("Get node info failed")
-		return
+		return fmt.Errorf("Get node info failed: %w", err)
 	}
 	log.Info("Got nodes info from server")
 	//core
@@ -94,15 +80,18 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	v2core.ReloadCh = reloadCh
 	err = v2core.Start(nodes.NodeInfos)
 	if err != nil {
-		log.WithField("err", err).Error("Start core failed")
-		return
+		return fmt.Errorf("Start core failed: %w", err)
 	}
-	defer v2core.Close()
+	defer func() {
+		if v2core != nil {
+			_ = nodes.Close()
+			_ = v2core.Close()
+		}
+	}()
 	//node
 	err = nodes.Start(c.NodeConfigs, v2core)
 	if err != nil {
-		log.WithField("err", err).Error("Run nodes failed")
-		return
+		return fmt.Errorf("Run nodes failed: %w", err)
 	}
 	log.Info("Nodes started")
 	// MosVPN: the telemetry the admin node table shows, and the channel the panel
@@ -118,8 +107,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			}
 		})
 		if err != nil {
-			log.WithField("err", err).Error("start watch failed")
-			return
+			return fmt.Errorf("start watch failed: %w", err)
 		}
 	}
 	// clear memory
@@ -127,43 +115,30 @@ func serverHandle(_ *cobra.Command, _ []string) {
 
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(osSignals)
+	var retry <-chan time.Time
 
 	for {
 		select {
 		case <-osSignals:
 			log.Info("收到退出信号，正在关闭程序...")
-			os.Exit(0)
+			return nil
+		case <-retry:
 		case <-reloadCh:
-			log.Info("收到重启信号，正在重新加载配置...")
-			if err := reload(config, &nodes, &v2core); err != nil {
-				log.WithField("err", err).Panic("重启失败")
+		}
+		retry = nil
+		if err := reload(config, &nodes, &v2core); err != nil {
+			if v2core == nil {
+				return fmt.Errorf("restart failed: %w", err)
 			}
-			log.Info("重启成功")
+			log.WithError(err).Error("Reload failed, keeping current nodes and retrying in 30s")
+			retry = time.After(30 * time.Second)
 		}
 	}
 }
 
-func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
-	// Preserve old reload channel so new core continues to receive signals
-	var oldReloadCh chan struct{}
-	if *v2core != nil {
-		oldReloadCh = (*v2core).ReloadCh
-	}
-
-	if err := (*nodes).Close(); err != nil {
-		return err
-	}
-
-	if err := (*v2core).Close(); err != nil {
-		return err
-	}
-
-	newConf := conf.New()
-	if err := newConf.LoadFromPath(config); err != nil {
-		return err
-	}
-
-	switch newConf.LogConfig.Level {
+func configureLog(c *conf.Conf) {
+	switch c.LogConfig.Level {
 	case "debug":
 		log.SetLevel(log.DebugLevel)
 	case "info":
@@ -173,32 +148,57 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	case "error":
 		log.SetLevel(log.ErrorLevel)
 	}
-	if newConf.LogConfig.Output != "" {
-		f, err := os.OpenFile(newConf.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	output := os.Stderr
+	if c.LogConfig.Output != "" {
+		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
-			log.WithField("err", err).Error("Open log file failed, using stdout instead")
+			log.WithError(err).Error("Open log file failed, using stderr")
 		} else {
-			// 关闭旧的日志文件（如果是文件）
-			if oldWriter, ok := log.StandardLogger().Out.(*os.File); ok && oldWriter != os.Stdout && oldWriter != os.Stderr {
-				oldWriter.Close()
-			}
-			log.SetOutput(f)
+			output = f
 		}
 	}
+	old, _ := log.StandardLogger().Out.(*os.File)
+	log.SetOutput(output)
+	if old != nil && old != os.Stdout && old != os.Stderr {
+		_ = old.Close()
+	}
+}
 
+func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
+	// Resolve the new config and panel data before interrupting live traffic.
+	newConf := conf.New()
+	if err := newConf.LoadFromPath(config); err != nil {
+		return err
+	}
+	if len(newConf.NodeConfigs) == 0 {
+		return fmt.Errorf("no nodes in %s", config)
+	}
 	newNodes, err := node.New(newConf.NodeConfigs)
 	if err != nil {
 		return err
 	}
-
+	oldCore := *v2core
+	// From this point the old instance can no longer serve. Propagate
+	// startup failures to the service manager instead of retrying in place.
+	*v2core = nil
+	if err := (*nodes).Close(); err != nil {
+		_ = oldCore.Close()
+		return err
+	}
+	if err := oldCore.Close(); err != nil {
+		return err
+	}
+	configureLog(newConf)
 	newCore := core.New(newConf)
 	// Reattach reload channel
-	newCore.ReloadCh = oldReloadCh
+	newCore.ReloadCh = oldCore.ReloadCh
 	if err := newCore.Start(newNodes.NodeInfos); err != nil {
 		return err
 	}
 
 	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
+		_ = newNodes.Close()
+		_ = newCore.Close()
 		return err
 	}
 

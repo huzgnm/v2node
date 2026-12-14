@@ -2,7 +2,17 @@ package panel
 
 import (
 	"fmt"
+	"net/http"
+
+	"github.com/go-resty/resty/v2"
+	"github.com/wyx2685/v2node/conf"
 )
+
+// NewReporter shares the connection pool across beats. Request settings still
+// come from the current node config, including after a panel change.
+func NewReporter(c *conf.NodeConfig) (*Client, error) {
+	return newClient(c, resty.NewWithClient(&http.Client{Transport: http.DefaultTransport}))
+}
 
 // MosVPN host telemetry, sent the same way this agent calls every other panel
 // API: through the shared client, which already carries node_type / node_id /

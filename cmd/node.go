@@ -1,12 +1,10 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"strconv"
 
 	"github.com/spf13/cobra"
+	"github.com/wyx2685/v2node/conf"
 )
 
 // One machine commonly serves several nodes from one config, and the panel hands
@@ -22,10 +20,6 @@ var (
 	addTimeout    int
 	addReportKey  string
 )
-
-// The mode a freshly created config gets: it holds the panel ApiKey, so it is
-// not world-readable.
-const newConfigMode = os.FileMode(0o600)
 
 var nodeCommand = cobra.Command{
 	Use:   "node",
@@ -57,76 +51,39 @@ func nodeAddHandle(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("--api-host, --node-id and --api-key are required")
 	}
 
-	doc := map[string]any{}
-	mode := newConfigMode
-	raw, err := os.ReadFile(addConfigPath)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("parse %s: %w", addConfigPath, err)
+	updated := false
+	count := 0
+	err := conf.EditJSON(addConfigPath, true, func(doc map[string]any) error {
+		nodes, err := nodeList(doc)
+		if err != nil {
+			return err
 		}
-		// Keep whatever mode the operator gave the file. Writing a temp file and
-		// renaming it would otherwise silently relax 0600 to 0644 on a file that
-		// holds the ApiKey and the control secret.
-		if info, err := os.Stat(addConfigPath); err == nil {
-			mode = info.Mode().Perm()
+		for _, existing := range nodes {
+			node, ok := existing.(map[string]any)
+			if ok && conf.SameNodeID(node["NodeID"], addNodeID) {
+				applyNode(node)
+				updated = true
+				break
+			}
 		}
-	case os.IsNotExist(err):
-		doc["Log"] = map[string]any{"Level": "warning", "Output": "", "Access": "none"}
-	default:
-		return fmt.Errorf("read %s: %w", addConfigPath, err)
-	}
-
-	nodes, err := nodeList(doc)
+		if !updated {
+			entry := map[string]any{}
+			applyNode(entry)
+			nodes = append(nodes, entry)
+		}
+		doc["Nodes"] = nodes
+		count = len(nodes)
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-
-	updated := false
-	for i, existing := range nodes {
-		node, ok := existing.(map[string]any)
-		if !ok || !sameNodeID(node["NodeID"], addNodeID) {
-			continue
-		}
-		// Re-running the same install command must update this node in place,
-		// not replace the whole entry: anything the operator tuned by hand
-		// (Timeout, extra keys) has to survive.
-		applyNode(node)
-		nodes[i] = node
-		updated = true
-		break
-	}
-	if !updated {
-		entry := map[string]any{"Timeout": addTimeout}
-		applyNode(entry)
-		nodes = append(nodes, entry)
-	}
-	doc["Nodes"] = nodes
-
-	out, err := json.MarshalIndent(doc, "", "    ")
-	if err != nil {
-		return fmt.Errorf("encode config: %w", err)
-	}
-	tmp := addConfigPath + ".mosvpn.tmp"
-	if err := os.WriteFile(tmp, out, mode); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	// WriteFile only applies the mode when it creates the file, so an earlier
-	// interrupted run could leave a temp file with the wrong mode behind.
-	if err := os.Chmod(tmp, mode); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("chmod %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, addConfigPath); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace %s: %w", addConfigPath, err)
 	}
 
 	action := "added"
 	if updated {
 		action = "updated"
 	}
-	fmt.Printf("node %d %s in %s (%d node(s) total)\n", addNodeID, action, addConfigPath, len(nodes))
+	fmt.Printf("node %d %s in %s (%d node(s) total)\n", addNodeID, action, addConfigPath, count)
 
 	return nil
 }
@@ -145,28 +102,6 @@ func nodeList(doc map[string]any) ([]any, error) {
 	}
 
 	return nodes, nil
-}
-
-// sameNodeID compares ids across the shapes a hand-edited config can hold: JSON
-// numbers decode to float64, but an operator may well have quoted the value, and
-// treating "61" as a different node would start node 61 twice.
-func sameNodeID(value any, want int) bool {
-	switch v := value.(type) {
-	case float64:
-		return int(v) == want
-	case int:
-		return v == want
-	case json.Number:
-		if parsed, err := strconv.Atoi(v.String()); err == nil {
-			return parsed == want
-		}
-	case string:
-		if parsed, err := strconv.Atoi(v); err == nil {
-			return parsed == want
-		}
-	}
-
-	return false
 }
 
 // applyNode writes the fields this command owns, leaving every other key alone.

@@ -73,7 +73,7 @@ func countRestarts(t *testing.T) *int {
 	t.Helper()
 	n := 0
 	old := restartAgent
-	restartAgent = func() { n++ }
+	restartAgent = func() error { n++; return nil }
 	t.Cleanup(func() { restartAgent = old })
 	return &n
 }
@@ -212,4 +212,40 @@ func TestNoticeRidesAlongWithTheTick(t *testing.T) {
 	f := newPanel(t, []panel.MosvpnCommand{noop("a")})
 	tick([]conf.NodeConfig{nodeAt(f, 7)}, payload{Notice: "disk 97% full, cleaned 240 MB"}, "", map[int][]*control.Result{})
 	sameSeq(t, f.notices, "disk 97% full, cleaned 240 MB", "disk 97% full, cleaned 240 MB")
+}
+
+func TestBeatsReuseConnectionAndReadCurrentConfig(t *testing.T) {
+	type observation struct{ addr, id, key string }
+	seen := make(chan observation, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- observation{r.RemoteAddr, r.URL.Query().Get("node_id"), r.Header.Get("X-Mosvpn-Node-Key")}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	node := conf.NodeConfig{APIHost: srv.URL, NodeID: 7, Key: "test", MosvpnKey: "one"}
+	for _, key := range []string{"one", "two"} {
+		node.MosvpnKey = key
+		tick([]conf.NodeConfig{node}, payload{}, "", map[int][]*control.Result{})
+	}
+	if len(seen) != 2 {
+		t.Fatalf("received %d beats", len(seen))
+	}
+	a, b := <-seen, <-seen
+	if a.addr != b.addr || a.key != "one" || b.key != "two" || a.id != "7" || b.id != "7" {
+		t.Fatalf("unexpected beats: %v, %v", a, b)
+	}
+}
+
+func TestFailedRestartKeepsReporting(t *testing.T) {
+	f := newPanel(t, []panel.MosvpnCommand{restartCmd("r")})
+	old := restartAgent
+	restartAgent = func() error { return fmt.Errorf("service unavailable") }
+	t.Cleanup(func() { restartAgent = old })
+	nodes := []conf.NodeConfig{nodeAt(f, 7)}
+	pending := map[int][]*control.Result{}
+	if !tick(nodes, payload{}, "", pending) {
+		t.Fatal("failed restart stopped the report loop")
+	}
+	tick(nodes, payload{}, "", pending)
+	sameSeq(t, f.results, "", "r", "")
 }

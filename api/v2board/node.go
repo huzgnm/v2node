@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -133,26 +133,19 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		return nil, fmt.Errorf("received nil response")
 	}
 
-	if r.StatusCode() == 304 {
+	if r.StatusCode() == http.StatusNotModified && c.responseBodyHash != "" {
 		return nil, nil
+	}
+	if r.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("get node config: http %d", r.StatusCode())
 	}
 	hash := sha256.Sum256(r.Body())
 	newBodyHash := hex.EncodeToString(hash[:])
 	if c.responseBodyHash == newBodyHash {
+		c.nodeEtag = r.Header().Get("ETag")
 		return nil, nil
 	}
-	c.responseBodyHash = newBodyHash
-	c.nodeEtag = r.Header().Get("ETag")
 
-	if r != nil {
-		defer func() {
-			if r.RawBody() != nil {
-				r.RawBody().Close()
-			}
-		}()
-	} else {
-		return nil, fmt.Errorf("received nil response")
-	}
 	node = &NodeInfo{
 		Id: c.NodeId,
 	}
@@ -204,27 +197,47 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		cm.CertInfo.TlsCert = cm.TlsSettings.TlsCert
 		cm.CertInfo.TlsKey = cm.TlsSettings.TlsKey
 	}
-	// set interval
-	node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
-	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
-
+	if cm.BaseConfig == nil {
+		return nil, fmt.Errorf("missing base_config")
+	}
+	node.PushInterval, err = intervalToTime(cm.BaseConfig.PushInterval)
+	if err != nil {
+		return nil, fmt.Errorf("push_interval: %w", err)
+	}
+	node.PullInterval, err = intervalToTime(cm.BaseConfig.PullInterval)
+	if err != nil {
+		return nil, fmt.Errorf("pull_interval: %w", err)
+	}
 	node.Common = cm
 
+	// A bad response must remain retryable, even when the panel repeats its ETag.
+	c.responseBodyHash = newBodyHash
+	c.nodeEtag = r.Header().Get("ETag")
 	return node, nil
 }
 
-func intervalToTime(i interface{}) time.Duration {
-	switch reflect.TypeOf(i).Kind() {
-	case reflect.Int:
-		return time.Duration(i.(int)) * time.Second
-	case reflect.String:
-		i, _ := strconv.Atoi(i.(string))
-		return time.Duration(i) * time.Second
-	case reflect.Float64:
-		return time.Duration(i.(float64)) * time.Second
-	default:
-		return time.Duration(reflect.ValueOf(i).Int()) * time.Second
+func intervalToTime(value any) (time.Duration, error) {
+	var seconds int64
+	switch v := value.(type) {
+	case string:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("expected integer seconds")
+		}
+		seconds = n
+	case float64:
+		seconds = int64(v)
+		if float64(seconds) != v {
+			return 0, fmt.Errorf("expected integer seconds")
+		}
+	case int:
+		seconds = int64(v)
 	}
+	// The task timeout is computed as five times this interval.
+	if seconds <= 0 || seconds > int64(time.Duration(1<<63-1)/5/time.Second) {
+		return 0, fmt.Errorf("expected a positive interval in seconds")
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func (t TlsSettings) EffectiveServerNames() []string {

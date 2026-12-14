@@ -38,12 +38,6 @@ type Result struct {
 	RestartAfter bool `json:"-"`
 }
 
-// Restart hands the process back to the service manager. Exported so the caller
-// can report first and restart second.
-func Restart() {
-	scheduleRestart()
-}
-
 // Apply runs one command and describes what happened. A command never aborts the
 // agent: a node that fails to update must keep serving customers and keep
 // reporting, so every failure comes back as a Result instead.

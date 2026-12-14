@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - master
+      - main
     paths:
       - "**/*.go"
+      - "script/*.sh"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/release.yml"
@@ -14,21 +15,32 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - "**/*.go"
+      - "script/*.sh"
       - "go.mod"
       - "go.sum"
       - ".github/workflows/release.yml"
   release:
     types: [published]
 
-# The release job attaches the built zips to the release, which the default
-# read-only workflow token cannot do: every upload came back "Resource not
-# accessible by integration" while the builds themselves passed.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: GOEXPERIMENT=jsonv2 go test ./...
+      - run: bash -n script/install.sh && bash -n script/v2node.sh
+      - run: bash script/install_test.sh
 
   build:
+    needs: test
+    permissions:
+      contents: write
     strategy:
       matrix:
         # Include amd64 on all platforms.
@@ -149,7 +161,8 @@ jobs:
             DOWNLOAD_URL="https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/${i}.dat"
             FILE_NAME="${i}.dat"
             echo -e "Downloading ${DOWNLOAD_URL}..."
-            curl -L "${DOWNLOAD_URL}" -o ./build_assets/${FILE_NAME}
+            curl -fSL --retry 2 "${DOWNLOAD_URL}" -o "./build_assets/${FILE_NAME}"
+            test -s "./build_assets/${FILE_NAME}"
           done
       - name: Create ZIP archive
         shell: bash

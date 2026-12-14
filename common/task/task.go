@@ -13,88 +13,88 @@ type Task struct {
 	Name     string
 	Interval time.Duration
 	Execute  func(context.Context) error
-	Access   sync.RWMutex
-	Running  bool
 	ReloadCh chan struct{}
-	Stop     chan struct{}
+
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (t *Task) Start(first bool) error {
-	t.Access.Lock()
-	if t.Running {
-		t.Access.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancel != nil {
 		return nil
 	}
-	t.Running = true
-	t.Stop = make(chan struct{})
-	t.Access.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.cancel = cancel
+	done := make(chan struct{})
+	t.done = done
 	go func() {
-		timer := time.NewTimer(t.Interval)
-		defer timer.Stop()
+		defer close(done)
+		defer cancel()
+		delay := t.Interval
 		if first {
-			if err := t.ExecuteWithTimeout(); err != nil {
-				return
-			}
+			delay = 0
 		}
-
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
 		for {
-			timer.Reset(t.Interval)
 			select {
+			case <-ctx.Done():
+				return
 			case <-timer.C:
-				// continue
-			case <-t.Stop:
+			}
+			if ctx.Err() != nil {
 				return
 			}
-
-			if err := t.ExecuteWithTimeout(); err != nil {
+			if err := t.executeWithTimeout(ctx); err != nil {
 				log.Errorf("Task %s execution error: %v", t.Name, err)
 				return
 			}
+			timer.Reset(t.Interval)
 		}
 	}()
-
 	return nil
 }
 
 func (t *Task) ExecuteWithTimeout() error {
-	ctx, cancel := context.WithTimeout(context.Background(), min(5*t.Interval, 5*time.Minute))
+	return t.executeWithTimeout(context.Background())
+}
+
+func (t *Task) executeWithTimeout(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, min(5*t.Interval, 5*time.Minute))
 	defer cancel()
-	done := make(chan error, 1)
 
-	go func() {
-		done <- t.Execute(ctx)
-	}()
-
-	select {
-	case <-ctx.Done():
-		log.Errorf("Task %s execution timed out, reloading", t.Name)
-		if t.ReloadCh != nil {
+	// Run the callback in the task goroutine. The watchdog can request a
+	// reload, but shutdown must still wait for all access to the core to end.
+	stop := context.AfterFunc(ctx, func() {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			log.Errorf("Task %s execution timed out, reloading", t.Name)
 			select {
 			case t.ReloadCh <- struct{}{}:
 			default:
 			}
-		} else {
-			log.Panic("Reload failed")
 		}
+	})
+	err := t.Execute(ctx)
+	if ctx.Err() == nil {
+		stop()
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil
-	case err := <-done:
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
-		}
-		return err
 	}
-}
-
-func (t *Task) safeStop() {
-	t.Access.Lock()
-	if t.Running {
-		t.Running = false
-		close(t.Stop)
-	}
-	t.Access.Unlock()
+	return err
 }
 
 func (t *Task) Close() {
-	t.safeStop()
-	log.Warningf("Task %s stopped", t.Name)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancel == nil {
+		return
+	}
+	t.cancel()
+	<-t.done
+	t.cancel = nil
+	log.Debugf("Task %s stopped", t.Name)
 }

@@ -30,7 +30,11 @@ func (d *DynamicBucket) Get() *ratelimit.Bucket {
 }
 
 func (d *DynamicBucket) Update(rate int64) {
-	newB := ratelimit.NewBucketWithQuantum(time.Second, rate, rate)
+	// Existing writers keep this handle when the panel removes a limit.
+	var newB *ratelimit.Bucket
+	if rate > 0 {
+		newB = ratelimit.NewBucketWithQuantum(time.Second, rate, rate)
+	}
 	d.v.Store(newB)
 }
 

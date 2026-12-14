@@ -142,7 +142,10 @@ func tick(nodes []conf.NodeConfig, body payload, configPath string, pending map[
 		body.Token = node.Key
 		if !beat(client, body, node, configPath, pending) {
 			flushBeforeRestart(nodes, body, pending)
-			restartAgent()
+			if err := restartAgent(); err != nil {
+				log.WithError(err).Error("report: restart failed, continuing to report")
+				return true
+			}
 			return false
 		}
 	}
@@ -153,7 +156,7 @@ func clientFor(node conf.NodeConfig) *panel.Client {
 	if node.APIHost == "" || node.Key == "" {
 		return nil
 	}
-	client, err := panel.New(&node)
+	client, err := panel.NewReporter(&node)
 	if err != nil {
 		log.WithField("err", err).Debug("report: client failed")
 		return nil

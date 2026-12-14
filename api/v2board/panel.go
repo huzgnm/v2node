@@ -27,7 +27,10 @@ type Client struct {
 }
 
 func New(c *conf.NodeConfig) (*Client, error) {
-	client := resty.New()
+	return newClient(c, resty.New())
+}
+
+func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
 	retryCount := conf.DefaultNodeRetryCount
 	if c.RetryCount != nil {
 		retryCount = *c.RetryCount

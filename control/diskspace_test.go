@@ -134,7 +134,7 @@ func TestUpdateRemovesOwnLeftoversOnly(t *testing.T) {
 	h := newUpdateHost(t, releaseZip(t, "NEWBIN"), http.StatusOK)
 	writeSized(t, filepath.Join(h.tmp, "v2node-update123", "release.zip"), 5*mb)
 	writeSized(t, h.target+".new", 3*mb)
-	other := filepath.Join(h.tmp, "someone-else.tmp")
+	other := filepath.Join(h.tmp, "v2node-update123", "someone-else.tmp")
 	writeSized(t, other, 1*mb)
 
 	tag, err := selfUpdate("v9.9.9", h.config)
@@ -189,6 +189,9 @@ func TestUpdateEmptiesOwnLogsToMakeRoom(t *testing.T) {
 	}
 	if tag != "v9.9.9 (cleaned 120 MB: v2node logs 120 MB)" {
 		t.Fatalf("tag = %q", tag)
+	}
+	if h.vacuums != 0 {
+		t.Fatal("continued cleaning after recovering enough space")
 	}
 	if info, err := os.Stat(logFile); err != nil || info.Size() != 0 {
 		t.Fatal("log file should be emptied, not removed")

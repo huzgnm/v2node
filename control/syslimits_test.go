@@ -15,11 +15,11 @@ func isolateSystem(t *testing.T, logDir string) {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	oldLog, oldJ, oldRDir, oldR, oldPkg, oldRestart, oldBig := varLogDir, journaldDropIn, rsyslogDir, rsyslogDropIn, cleanPackages, restartService, biggestDirsFunc
+	oldJ, oldRDir, oldR, oldPkg, oldRestart, oldBig := journaldDropIn, rsyslogDir, rsyslogDropIn, cleanPackages, restartService, biggestDirsFunc
 	t.Cleanup(func() {
-		varLogDir, journaldDropIn, rsyslogDir, rsyslogDropIn, cleanPackages, restartService, biggestDirsFunc = oldLog, oldJ, oldRDir, oldR, oldPkg, oldRestart, oldBig
+		journaldDropIn, rsyslogDir, rsyslogDropIn, cleanPackages, restartService, biggestDirsFunc = oldJ, oldRDir, oldR, oldPkg, oldRestart, oldBig
 	})
-	varLogDir = logDir
+	t.Setenv("V2NODE_MANAGE_HOST_LOGS", "1")
 	journaldDropIn = filepath.Join(etc, "systemd", "journald.conf.d", "99-mosvpn-v2node.conf")
 	rsyslogDir = filepath.Join(etc, "rsyslog.d")
 	rsyslogDropIn = filepath.Join(rsyslogDir, "30-mosvpn-v2node.conf")
@@ -28,40 +28,18 @@ func isolateSystem(t *testing.T, logDir string) {
 	biggestDirsFunc = func(string, int) string { return "biggest: /var/log 7120 MB" }
 }
 
-func TestFreeSystemLogsRemovesRotatedAndEmptiesBigSyslog(t *testing.T) {
-	logDir := filepath.Join(t.TempDir(), "var-log")
-	isolateSystem(t, logDir)
-	oldFree := freeBytes
-	freeBytes = func(string) (uint64, error) { return 0, nil }
-	t.Cleanup(func() { freeBytes = oldFree })
-
-	rotated := []string{"syslog.1", "syslog.2.gz", "messages-20261101", "nginx/access.log.3.gz", "kern.log.old"}
-	for _, name := range rotated {
-		writeSized(t, filepath.Join(logDir, name), 2*mb)
+func TestDefaultCleanupLeavesHostAlone(t *testing.T) {
+	h := newUpdateHost(t, nil, 200)
+	t.Setenv("V2NODE_MANAGE_HOST_LOGS", "")
+	usedFraction = func(string) (float64, error) { return 0.99, nil }
+	cleanPackages = func() { t.Fatal("cleaned host package cache") }
+	LimitNodeLogs()
+	FreeSpaceIfLow(h.config)
+	if h.vacuums != 0 {
+		t.Fatal("cleaned host journal")
 	}
-	writeSized(t, filepath.Join(logDir, "syslog"), 120*mb)  // big live syslog: emptied
-	writeSized(t, filepath.Join(logDir, "messages"), 10*mb) // small live file: kept
-	writeSized(t, filepath.Join(logDir, "auth.log"), 80*mb) // not a syslog copy: kept
-
-	var c cleanup
-	freeSystemLogs("/", &c)
-	if got := c.String(); got != "cleaned 130 MB: old system logs 10 MB, syslog 120 MB" {
-		t.Fatalf("got %q", got)
-	}
-	for _, name := range rotated {
-		if _, err := os.Stat(filepath.Join(logDir, name)); !os.IsNotExist(err) {
-			t.Fatalf("%s not removed", name)
-		}
-	}
-	size := func(name string) int64 {
-		info, err := os.Stat(filepath.Join(logDir, name))
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		return info.Size()
-	}
-	if size("syslog") != 0 || size("messages") != 10*mb || size("auth.log") != 80*mb {
-		t.Fatalf("syslog=%d messages=%d auth.log=%d", size("syslog"), size("messages"), size("auth.log"))
+	if _, err := os.Stat(journaldDropIn); !os.IsNotExist(err) {
+		t.Fatal("changed host journald settings")
 	}
 }
 

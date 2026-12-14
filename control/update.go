@@ -2,6 +2,7 @@ package control
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +17,15 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/wyx2685/v2node/conf"
 )
 
 // The release repository this agent updates itself from. It must be the fork
 // that carries this control channel: updating from upstream would install a
 // binary without it and the node would drop off the panel's control.
 const releaseRepo = "huzgnm/v2node"
+
+const maxBinarySize = 512 << 20
 
 // Only a plain "latest" or a vX.Y.Z tag may reach the download URL.
 var refPattern = regexp.MustCompile(`^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$`)
@@ -30,56 +34,31 @@ var refPattern = regexp.MustCompile(`^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$`)
 // JSON config, preserving every other key, and writes it atomically. The
 // running agent's file watcher reloads from the new file.
 func rewriteNodeConfig(path string, nodeID int, apiHost, apiKey string) ([]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
-	}
-
-	nodes, ok := doc["Nodes"].([]any)
-	if !ok {
-		return nil, fmt.Errorf("config has no Nodes array")
-	}
-
-	applied := []string{}
-	found := false
-	for _, entry := range nodes {
-		node, ok := entry.(map[string]any)
+	var applied []string
+	err := conf.EditJSON(path, false, func(doc map[string]any) error {
+		nodes, ok := doc["Nodes"].([]any)
 		if !ok {
-			continue
+			return fmt.Errorf("config has no Nodes array")
 		}
-		id, ok := node["NodeID"].(float64)
-		if !ok || int(id) != nodeID {
-			continue
+		for _, entry := range nodes {
+			node, ok := entry.(map[string]any)
+			if !ok || !conf.SameNodeID(node["NodeID"], nodeID) {
+				continue
+			}
+			if apiHost != "" {
+				node["ApiHost"] = apiHost
+				applied = append(applied, "api_host")
+			}
+			if apiKey != "" {
+				node["ApiKey"] = apiKey
+				applied = append(applied, "api_key")
+			}
+			return nil
 		}
-		found = true
-		if apiHost != "" {
-			node["ApiHost"] = apiHost
-			applied = append(applied, "api_host")
-		}
-		if apiKey != "" {
-			node["ApiKey"] = apiKey
-			applied = append(applied, "api_key")
-		}
-	}
-	if !found {
-		return nil, fmt.Errorf("node %d not in config", nodeID)
-	}
-
-	out, err := json.MarshalIndent(doc, "", "    ")
+		return fmt.Errorf("node %d not in config", nodeID)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("encode config: %w", err)
-	}
-	tmp := path + ".mosvpn.tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return nil, fmt.Errorf("write temp config: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return nil, fmt.Errorf("replace config: %w", err)
+		return nil, err
 	}
 	return applied, nil
 }
@@ -149,11 +128,8 @@ func selfUpdate(ref, configPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !refPattern.MatchString(tag) && tag != "latest" {
-		// A tag coming back from the API still has to look like a version.
-		if !regexp.MustCompile(`^[A-Za-z0-9._-]+$`).MatchString(tag) {
-			return "", fmt.Errorf("invalid_tag")
-		}
+	if tag == "latest" || !refPattern.MatchString(tag) {
+		return "", fmt.Errorf("invalid_tag")
 	}
 
 	target, err := executablePath()
@@ -198,7 +174,7 @@ func selfUpdate(ref, configPath string) (string, error) {
 		return "", err
 	}
 	workDir := updateWorkDir(target)
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
+	if err := os.Mkdir(workDir, 0o700); err != nil {
 		return "", fmt.Errorf("work dir: %w", spaceHint(err, binDir))
 	}
 	defer os.RemoveAll(workDir)
@@ -251,6 +227,9 @@ func extractBinary(zipPath, dest string, fits func(size uint64) error) error {
 		if name != "v2node" || entry.FileInfo().IsDir() {
 			continue
 		}
+		if entry.UncompressedSize64 == 0 || entry.UncompressedSize64 > maxBinarySize || !entry.Mode().IsRegular() {
+			return fmt.Errorf("invalid v2node binary in release")
+		}
 		if err := fits(entry.UncompressedSize64); err != nil {
 			return err
 		}
@@ -259,12 +238,17 @@ func extractBinary(zipPath, dest string, fits func(size uint64) error) error {
 			return fmt.Errorf("read zip entry: %w", err)
 		}
 		defer rc.Close()
-		dst, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		dst, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
 		if err != nil {
 			return fmt.Errorf("stage binary: %w", spaceHint(err, filepath.Dir(dest)))
 		}
 		// Bounded copy: a release binary is tens of megabytes, not gigabytes.
-		if _, err := io.Copy(dst, io.LimitReader(rc, 512<<20)); err != nil {
+		// Read through EOF so the ZIP reader verifies the length and CRC.
+		n, err := io.Copy(dst, io.LimitReader(rc, int64(entry.UncompressedSize64)+1))
+		if err == nil && uint64(n) != entry.UncompressedSize64 {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
 			dst.Close()
 			return fmt.Errorf("stage binary: %w", spaceHint(err, filepath.Dir(dest)))
 		}
@@ -286,17 +270,18 @@ func spaceHint(err error, dir string) error {
 	return fmt.Errorf("disk full: %d MB free on %s; free space then retry", free/mb, dir)
 }
 
-// scheduleRestart hands the process back to the service manager shortly after
-// the HTTP answer has been flushed.
-func scheduleRestart() {
-	go func() {
-		time.Sleep(time.Second)
-		if path, err := exec.LookPath("systemctl"); err == nil {
-			if err := exec.Command(path, "restart", "v2node").Start(); err == nil {
-				return
-			}
-		}
-		log.Warn("control: systemctl unavailable, exiting so the supervisor restarts v2node")
-		os.Exit(0)
-	}()
+// Restart queues a service restart after the final heartbeat. Wait for the
+// manager to accept the request so a rejected job cannot stop reporting.
+func Restart() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if path, err := exec.LookPath("systemctl"); err == nil {
+		return exec.CommandContext(ctx, path, "--no-block", "restart", "v2node").Run()
+	}
+	if path, err := exec.LookPath("rc-service"); err == nil {
+		return exec.CommandContext(ctx, path, "v2node", "restart").Run()
+	}
+	log.Warn("control: no service manager found, exiting for supervisor restart")
+	os.Exit(0)
+	return nil
 }

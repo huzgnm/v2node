@@ -9,12 +9,13 @@ import (
 )
 
 // add runs the merge with the flags a panel install command would pass.
-func add(t *testing.T, path string, nodeID int, apiKey, _ string) error {
+func add(t *testing.T, path string, nodeID int, apiKey, reportKey string) error {
 	t.Helper()
 	addConfigPath = path
 	addAPIHost = "https://mosvpn.com"
 	addNodeID = nodeID
 	addAPIKey = apiKey
+	addReportKey = reportKey
 	addTimeout = 15
 
 	return nodeAddHandle(nil, nil)
@@ -174,5 +175,29 @@ func TestAddsASecondNodeWithoutLosingTheFirst(t *testing.T) {
 	}
 	if !ids[61] || !ids[62] {
 		t.Fatalf("both nodes must be present, got %v", ids)
+	}
+}
+
+func TestAddPreservesReportKeyAndRejectsInvalidDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := add(t, path, 7, "first", "report"); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(t, path, 7, "second", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := nodesOf(t, path)[0].(map[string]any)["MosvpnKey"]; got != "report" {
+		t.Fatalf("report key changed: %v", got)
+	}
+	for _, doc := range []string{"null", "{}{}", "{} trailing"} {
+		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := add(t, path, 7, "third", ""); err == nil {
+			t.Fatal("accepted invalid config")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != doc {
+			t.Fatal("modified invalid config")
+		}
 	}
 }

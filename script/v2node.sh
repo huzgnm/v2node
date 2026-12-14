@@ -106,32 +106,27 @@ before_show_menu() {
     show_menu
 }
 
+run_installer() (
+    local installer
+    installer=$(mktemp) || exit 1
+    trap 'rm -f -- "$installer"' EXIT
+    curl -fsSL --max-time 30 https://raw.githubusercontent.com/huzgnm/v2node/main/script/install.sh -o "$installer" || exit 1
+    [[ -s "$installer" ]] && bash -n "$installer" && bash "$installer" "$@"
+)
+
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/huzgnm/v2node/main/script/install.sh)
-    if [[ $? == 0 ]]; then
-        if [[ $# == 0 ]]; then
-            start
-        else
-            start 0
-        fi
-    fi
+    run_installer
 }
 
 update() {
+    local version
     if [[ $# == 0 ]]; then
-        echo && echo -n -e "输入指定版本(默认最新版): " && read version
+        read -rp "输入指定版本(默认最新版): " version
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/huzgnm/v2node/main/script/install.sh) $version
-    if [[ $? == 0 ]]; then
-        echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
-        exit
-    fi
-
-    if [[ $# == 0 ]]; then
-        before_show_menu
-    fi
+    run_installer "$version" || return 1
+    echo -e "${green}更新完成，请使用 v2node log 查看运行日志${plain}"
 }
 
 config() {
@@ -306,38 +301,24 @@ show_log() {
     fi
 }
 
-update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/huzgnm/v2node/main/script/v2node.sh
-    if [[ $? != 0 ]]; then
-        echo ""
-        echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
-        before_show_menu
-    else
-        chmod +x /usr/bin/v2node
-        echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
-    fi
-}
+update_shell() (
+    local tmp
+    tmp=$(mktemp /usr/bin/.v2node.XXXXXX) || exit 1
+    trap 'rm -f -- "$tmp"' EXIT
+    curl -fsSL --max-time 30 https://raw.githubusercontent.com/huzgnm/v2node/main/script/v2node.sh -o "$tmp" || exit 1
+    [[ -s "$tmp" ]] && bash -n "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" /usr/bin/v2node || exit 1
+    echo -e "${green}升级脚本成功，请重新运行脚本${plain}"
+)
 
 # 0: running, 1: not running, 2: not installed
 check_status() {
-    if [[ ! -f /usr/local/v2node/v2node ]]; then
-        return 2
-    fi
-    if [[ x"${release}" == x"alpine" ]]; then
-        temp=$(service v2node status | awk '{print $3}')
-        if [[ x"${temp}" == x"started" ]]; then
-            return 0
-        else
-            return 1
-        fi
+    [[ -f /usr/local/v2node/v2node ]] || return 2
+    if [[ "$release" == alpine ]]; then
+        service v2node status >/dev/null 2>&1 && return 0
     else
-        temp=$(systemctl status v2node | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-        if [[ x"${temp}" == x"running" ]]; then
-            return 0
-        else
-            return 1
-        fi
+        systemctl is-active --quiet v2node && return 0
     fi
+    return 1
 }
 
 check_enabled() {
@@ -421,44 +402,25 @@ show_v2node_version() {
 }
 
 generate_v2node_config() {
-        local api_host="$1"
-        local node_id="$2"
-        local api_key="$3"
-
-        mkdir -p /etc/v2node >/dev/null 2>&1
-        cat > /etc/v2node/config.json <<EOF
-{
-    "Log": {
-        "Level": "warning",
-        "Output": "",
-        "Access": "none"
-    },
-    "Nodes": [
-        {
-            "ApiHost": "${api_host}",
-            "NodeID": ${node_id},
-            "ApiKey": "${api_key}",
-            "Timeout": 15
-        }
-    ]
-}
-EOF
-        echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
-        if [[ x"${release}" == x"alpine" ]]; then
-            service v2node restart
-        else
-            systemctl restart v2node
-        fi
-        sleep 2
-        check_status
-        echo -e ""
-        if [[ $? == 0 ]]; then
-            echo -e "${green}v2node 重启成功${plain}"
-        else
-            echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
-        fi
+    mkdir -p /etc/v2node || return 1
+    /usr/local/v2node/v2node node add --config /etc/v2node/config.json \
+        --api-host "$1" --node-id "$2" --api-key "$3" --report-key "${4:-}" || return 1
+    restart_and_check
 }
 
+restart_and_check() {
+    if [[ "$release" == alpine ]]; then
+        service v2node restart || return 1
+    else
+        systemctl restart v2node || return 1
+    fi
+    sleep 2
+    if ! check_status; then
+        echo "v2node failed to start. Check v2node log." >&2
+        return 1
+    fi
+    echo "v2node started"
+}
 
 generate_config_file() {
     # 交互式收集参数，提供示例默认值
@@ -468,7 +430,7 @@ generate_config_file() {
     node_id=${node_id:-1}
     read -rp "节点通讯密钥: " api_key
 
-    # 生成配置文件（覆盖可能从包中复制的模板）
+    # Preserve other nodes and manually configured fields.
     generate_v2node_config "$api_host" "$node_id" "$api_key"
 }
 
@@ -570,7 +532,7 @@ if [[ $# > 0 ]]; then
         "enable") check_install 0 && enable 0 ;;
         "disable") check_install 0 && disable 0 ;;
         "log") check_install 0 && show_log 0 ;;
-        "update") check_install 0 && update 0 $2 ;;
+        "update") check_install 0 && update 0 "$2" ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
         "install") check_uninstall 0 && install 0 ;;

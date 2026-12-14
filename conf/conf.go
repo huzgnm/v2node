@@ -2,7 +2,6 @@ package conf
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/spf13/viper"
 )
@@ -44,11 +43,6 @@ func New() *Conf {
 }
 
 func (p *Conf) LoadFromPath(filePath string) error {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open config file error: %s", err)
-	}
-	defer f.Close()
 	v := viper.New()
 	v.SetConfigFile(filePath)
 	if err := v.ReadInConfig(); err != nil {

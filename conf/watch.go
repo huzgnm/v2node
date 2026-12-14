@@ -3,50 +3,65 @@ package conf
 import (
 	"fmt"
 	"log"
+	"path/filepath"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 )
 
 func (p *Conf) Watch(filePath string, reload func()) error {
+	_, err := watchConfig(filePath, 500*time.Millisecond, reload)
+	return err
+}
+
+// Watch the parent directory because node add and reconfig replace the file.
+// Coalesce bursts of writes and let the server load the new config once.
+func watchConfig(path string, delay time.Duration, reload func()) (*fsnotify.Watcher, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		return fmt.Errorf("new watcher error: %s", err)
+		return nil, fmt.Errorf("new watcher: %w", err)
+	}
+	if err := watcher.Add(filepath.Dir(path)); err != nil {
+		watcher.Close()
+		return nil, fmt.Errorf("watch config directory: %w", err)
 	}
 	go func() {
-		var pre time.Time
-		defer watcher.Close()
+		var timer *time.Timer
+		var due <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 		for {
 			select {
-			case e := <-watcher.Events:
-				if e.Has(fsnotify.Chmod) {
+			case e, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if filepath.Clean(e.Name) != path || !e.Has(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) {
 					continue
 				}
-				if pre.Add(10 * time.Second).After(time.Now()) {
-					continue
+				if timer == nil {
+					timer = time.NewTimer(delay)
+				} else {
+					timer.Reset(delay)
 				}
-				pre = time.Now()
-				go func() {
-					time.Sleep(5 * time.Second)
-					log.Println("config file changed, reloading...")
-					*p = *New()
-					err := p.LoadFromPath(filePath)
-					if err != nil {
-						log.Printf("reload config error: %s", err)
-					}
-					reload()
-					log.Println("reload config success")
-				}()
-			case err := <-watcher.Errors:
-				if err != nil {
-					log.Printf("File watcher error: %s", err)
+				due = timer.C
+			case <-due:
+				due = nil
+				reload()
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
 				}
+				log.Printf("File watcher error: %s", err)
 			}
 		}
 	}()
-	err = watcher.Add(filePath)
-	if err != nil {
-		return fmt.Errorf("watch file error: %s", err)
-	}
-	return nil
+	return watcher, nil
 }
