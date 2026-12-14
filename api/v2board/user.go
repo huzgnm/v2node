@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -34,7 +35,8 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
-// GetUserList will pull user from v2board
+// GetUserList returns nil only for a cached 304. A non-nil empty slice is
+// an authoritative snapshot and revokes the last users on the node.
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	const path = "/api/v1/server/UniProxy/user"
 	r, err := c.client.R().
@@ -63,6 +65,9 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		if err := decoder.Decode(userlist); err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
 		}
+		if _, err := decoder.PeekCode(); err != io.EOF {
+			return nil, errors.New("expected a single MessagePack user list")
+		}
 	} else if err := json.UnmarshalRead(r.RawResponse.Body, userlist); err != nil {
 		return nil, fmt.Errorf("decode user list error: %w", err)
 	}
@@ -72,7 +77,7 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	users := slices.DeleteFunc(userlist.Users, func(u UserInfo) bool {
 		return u.Id <= 0 || strings.TrimSpace(u.Uuid) == ""
 	})
-	if len(users) == 0 {
+	if len(users) == 0 && len(userlist.Users) != 0 {
 		return nil, fmt.Errorf("no valid users in %d records", len(userlist.Users))
 	}
 	if skipped := len(userlist.Users) - len(users); skipped > 0 {
@@ -80,6 +85,12 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	}
 	c.userEtag = r.Header().Get("ETag")
 	return users, nil
+}
+
+// ResetUserETag forces the next poll to retry a snapshot the controller
+// could not apply. It runs on the same monitor as GetUserList.
+func (c *Client) ResetUserETag() {
+	c.userEtag = ""
 }
 
 // GetUserAlive will fetch the alive_ip count for users

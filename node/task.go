@@ -88,26 +88,25 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}).Error("Get user list failed")
 		return nil
 	}
-	// get user alive
-	newA, err := c.apiClient.GetUserAlive(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+	// A cached 304 leaves the list unchanged. A non-nil [] must reach
+	// compareUserList even when the optional device-count API is down.
+	if len(newU) > 0 || (newU == nil && len(c.userList) > 0) {
+		newA, err := c.apiClient.GetUserAlive(ctx)
+		if err != nil {
+			if newU != nil {
+				c.apiClient.ResetUserETag()
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			log.WithError(err).WithField("tag", c.tag).Error("Get alive list failed")
+			return nil
 		}
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-			"err": err,
-		}).Error("Get alive list failed")
-		return nil
+		if newA != nil {
+			c.limiter.UpdateAliveList(newA)
+		}
 	}
-
-	// update alive list
-	if newA != nil {
-		c.limiter.UpdateAliveList(newA)
-	}
-	// node no changed, check users
-	if len(newU) == 0 {
-		log.WithField("tag", c.tag).Debug("User list no change")
+	if newU == nil {
 		return nil
 	}
 	deleted, added, modified := compareUserList(c.userList, newU)
@@ -115,6 +114,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		// have deleted users
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
+			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
@@ -130,6 +130,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 			Users:    added,
 		})
 		if err != nil {
+			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,

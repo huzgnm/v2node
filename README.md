@@ -50,6 +50,15 @@ An explicit `"Nodes": []` stops all listeners and keeps the process idle.
 With file watching enabled, adding nodes resumes service. A missing or invalid
 node list is rejected during reload.
 
+## Nodes with no users
+
+A successful panel response with `{"users":[]}` revokes all users on that
+node, including the last one. The node can start or reload with no users
+and keeps polling for new ones. A cached HTTP 304 leaves access unchanged.
+HTTP errors, missing or null lists, malformed responses and lists containing
+only invalid records do not revoke existing users. Panels should return an
+error if they cannot fetch users, since an empty array is authoritative.
+
 ## 构建
 ``` bash
 GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/wyx2685/v2node/cmd.version=$version' -s -w -buildid="

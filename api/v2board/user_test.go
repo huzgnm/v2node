@@ -68,14 +68,19 @@ func TestUserListSkipsBadRecordsAndCachesOnlyUsableLists(t *testing.T) {
 				}
 				return data
 			}
-			responses := make(chan []byte, 4)
-			for _, list := range [][]UserInfo{nil, {}, bad, mixed} {
+			responses := make(chan []byte, 5)
+			for _, list := range [][]UserInfo{nil, bad, mixed, {}} {
 				responses <- encode(UserListBody{Users: list})
 			}
+			responses <- append(encode(UserListBody{Users: []UserInfo{}}), 0)
 			close(responses)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", mime)
-				w.Header().Set("ETag", "new")
+				if r.Header.Get("If-None-Match") == "new" {
+					w.Header().Set("ETag", "empty")
+				} else {
+					w.Header().Set("ETag", "new")
+				}
 				_, _ = w.Write(<-responses)
 			}))
 			defer srv.Close()
@@ -84,7 +89,7 @@ func TestUserListSkipsBadRecordsAndCachesOnlyUsableLists(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.userEtag = "old"
-			for range 3 {
+			for range 2 {
 				if users, err := c.GetUserList(context.Background()); err == nil || users != nil || c.userEtag != "old" {
 					t.Fatalf("unusable list: users=%v err=%v etag=%q", users, err, c.userEtag)
 				}
@@ -92,6 +97,13 @@ func TestUserListSkipsBadRecordsAndCachesOnlyUsableLists(t *testing.T) {
 			users, err := c.GetUserList(context.Background())
 			if err != nil || !slices.Equal(users, []UserInfo{first, last}) || c.userEtag != "new" {
 				t.Fatalf("mixed list: users=%v err=%v etag=%q", users, err, c.userEtag)
+			}
+			users, err = c.GetUserList(context.Background())
+			if err != nil || users == nil || len(users) != 0 || c.userEtag != "empty" {
+				t.Fatalf("empty snapshot: users=%#v err=%v etag=%q", users, err, c.userEtag)
+			}
+			if _, err = c.GetUserList(context.Background()); err == nil || c.userEtag != "empty" {
+				t.Fatalf("accepted trailing data or changed ETag: %v %q", err, c.userEtag)
 			}
 		})
 	}
