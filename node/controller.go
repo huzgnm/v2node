@@ -44,12 +44,16 @@ func (c *Controller) prepareUsers(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get user list error: %w", err)
 	}
-	if len(users) == 0 {
-		return errors.New("empty user list")
+	if users == nil {
+		return errors.New("missing initial user list")
 	}
-	alive, err := c.apiClient.GetUserAlive(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %w", err)
+	var alive map[int]int
+	if len(users) > 0 {
+		alive, err = c.apiClient.GetUserAlive(ctx)
+		if err != nil {
+			c.apiClient.ResetUserETag()
+			return fmt.Errorf("failed to get user alive list: %w", err)
+		}
 	}
 	c.userList, c.aliveMap = users, alive
 	return nil

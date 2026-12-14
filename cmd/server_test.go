@@ -106,7 +106,9 @@ func TestReloadKeepsAllNodesWhenSecondUserListFails(t *testing.T) {
 		body   string
 	}{
 		{"error with valid payload", http.StatusServiceUnavailable, valid},
-		{"empty user list", http.StatusOK, `{"users":[]}`},
+		{"missing user list", http.StatusOK, `{}`},
+		{"null user list", http.StatusOK, `{"users":null}`},
+		{"truncated empty list", http.StatusOK, `{"users":[]`},
 		{"missing user", http.StatusOK, `{"users":[null]}`},
 		{"truncated JSON", http.StatusOK, strings.TrimSuffix(valid, "}")},
 		{"unexpected not modified", http.StatusNotModified, ""},
