@@ -127,7 +127,7 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, panelRequestError(err)
 	}
 	if r == nil {
 		return nil, fmt.Errorf("received nil response")

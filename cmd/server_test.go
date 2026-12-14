@@ -188,3 +188,32 @@ func TestCancelReloadWhileFetchingUsers(t *testing.T) {
 		t.Fatal("reload did not honor cancellation")
 	}
 }
+
+func TestLegacyDefaultStartupErrorOmitsPanelToken(t *testing.T) {
+	if path := os.Getenv("V2NODE_TEST_STARTUP_CONFIG"); path != "" {
+		command.SetArgs([]string{"server", "--config", path})
+		Run()
+		return
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	const key = "test-panel-token"
+	doc := fmt.Sprintf(`{"Log":{"Level":"warning","Output":"","Access":"none"},"Nodes":[{"NodeID":1,"ApiHost":%q,"ApiKey":%q,"RetryCount":0}]}`, srv.URL, key)
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLegacyDefaultStartupErrorOmitsPanelToken$")
+	cmd.Env = append(os.Environ(), "V2NODE_TEST_STARTUP_CONFIG="+path)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("expected startup failure, got %v", err)
+	}
+	msg := stderr.String()
+	if !strings.Contains(msg, "Error: Get node info failed") || strings.Contains(msg, key) || strings.Contains(msg, "token=") || strings.Count(msg, "\n") != 1 {
+		t.Fatalf("expected a single startup error without a token, got %q", msg)
+	}
+}

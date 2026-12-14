@@ -300,7 +300,7 @@ LimitNOFILE=999999
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
 StandardOutput=null
-StandardError=null
+StandardError=journal
 Restart=always
 RestartSec=10
 
@@ -308,7 +308,7 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
     if [[ -L "$unit" ]]; then exit 0; fi
-    if [[ -e "$unit" ]] && ! sed '/^StandardOutput=null$/d; /^StandardError=null$/d' "$tmp" | cmp -s - "$unit"; then
+    if [[ -e "$unit" ]] && ! sed '/^StandardOutput=null$/d; /^StandardError=journal$/d' "$tmp" | cmp -s - "$unit"; then
         exit 0
     fi
     chmod 644 "$tmp" && mv -f "$tmp" "$unit"

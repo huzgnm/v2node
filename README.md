@@ -20,27 +20,24 @@ Running it again merges by `NodeID` and preserves other nodes.
 ## Logging on small VPS instances
 
 New configs and configs without a log section default to `"Level": "none"`
-and `"Access": "none"`. This disables agent and Xray logs. Existing explicit
-file logging is preserved. To disable it, set the JSON `Log` object to
-`{"Level":"none","Output":"","Access":"none"}`. The panel still receives
-heartbeats and traffic reports.
+and `"Access": "none"`. The old installer's complete default block
+`{"Level":"warning","Output":"","Access":"none"}` also disables agent and
+Xray logs on startup and reload. This works after a binary-only update
+without rewriting the file. A manually entered identical block has the
+same effect. Other explicit levels and file destinations are preserved.
+Heartbeats and traffic reports continue while logging is off.
 
-The installer sends service stdout and stderr to `null` on new installs and
-when upgrading its unmodified systemd template. It preserves custom units and
-drop-ins. A binary-only update leaves the service unit unchanged. Check
-`v2node status` for service health. To troubleshoot temporarily, set the log
-level to `warning` with an empty `Output` and use `systemctl edit v2node` to
-add the following settings.
+The installer discards stdout and sends stderr to the systemd journal on
+new installs and upgrades of the unmodified legacy unit. Startup errors
+and runtime crashes remain visible in `journalctl -u v2node.service`.
+Custom units and drop-ins are preserved. A binary-only update leaves the
+unit unchanged.
 
-```ini
-[Service]
-StandardOutput=journal
-StandardError=journal
-```
-
-Restart the service for unit changes to take effect. After debugging, remove
-those two overrides, restore `Level` to `none` and restart the service.
-Systemd can still record service lifecycle events.
+For temporary warnings in the journal, replace the entire `Log` object
+with `{"Level":"warning"}` and ensure the service routes stderr to the
+journal. To turn logging off again, use
+`{"Level":"none","Output":"","Access":"none"}`. Systemd can still record
+service lifecycle events.
 
 By default, low-disk cleanup covers v2node log files and update leftovers.
 For dedicated hosts, set `Environment=V2NODE_MANAGE_HOST_LOGS=1` under

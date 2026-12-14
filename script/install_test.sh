@@ -51,7 +51,7 @@ if restart_and_check 2>/dev/null; then exit 1; fi
 unit="$root/etc/systemd/system/v2node.service"
 install_systemd_unit
 grep -qx 'StandardOutput=null' "$unit"
-grep -qx 'StandardError=null' "$unit"
+grep -qx 'StandardError=journal' "$unit"
 if grep -q 'V2NODE_MANAGE_HOST_LOGS=1' "$unit"; then exit 1; fi
 cp "$unit" "$root/quiet"
 sed '/^StandardOutput=/d; /^StandardError=/d' "$root/quiet" > "$unit"

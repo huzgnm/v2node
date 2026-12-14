@@ -18,10 +18,17 @@ func TestQuietDefaultAndExplicitLogs(t *testing.T) {
 	}
 	for doc, want := range map[string]string{
 		`{"Nodes":[]}`: "none",
-		`{"Nodes":[],"Log":{"Output":"custom.log"}}`:                "info",
-		`{"Nodes":[],"Log":{"Access":"access.log"}}`:                "info",
-		`{"Nodes":[],"Log":{"Level":"none","Output":"custom.log"}}`: "none",
-		`{"Nodes":[],"Log":{"Level":"warning"}}`:                    "warning",
+		`{"Nodes":[],"Log":{"Output":"custom.log"}}`:                                      "info",
+		`{"Nodes":[],"Log":{"Access":"access.log"}}`:                                      "info",
+		`{"Nodes":[],"Log":{"Level":"none","Output":"custom.log"}}`:                       "none",
+		`{"Nodes":[],"Log":{"Level":"warning"}}`:                                          "warning",
+		`{"Nodes":[],"Log":{"Level":"warning","Output":"","Access":"none"}}`:              "none",
+		`{"Nodes":[],"Log":{"Level":"warning","Output":""}}`:                              "warning",
+		`{"Nodes":[],"Log":{"Level":"warning","Access":"none"}}`:                          "warning",
+		`{"Nodes":[],"Log":{"Level":"warning","Output":"app.log","Access":"none"}}`:       "warning",
+		`{"Nodes":[],"Log":{"Level":"warning","Output":"","Access":"access.log"}}`:        "warning",
+		`{"Nodes":[],"Log":{"Level":"warning","Output":"","Access":"none","Extra":true}}`: "warning",
+		`{"Nodes":[],"Log":{"Level":"info","Output":"","Access":"none"}}`:                 "info",
 	} {
 		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
 			t.Fatal(err)
@@ -29,6 +36,9 @@ func TestQuietDefaultAndExplicitLogs(t *testing.T) {
 		c := New()
 		if err := c.LoadFromPath(path); err != nil || c.LogConfig.Level != want || c.NodeConfigs == nil || len(c.NodeConfigs) != 0 {
 			t.Fatalf("%s: %+v %v", doc, c, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != doc {
+			t.Fatalf("loading changed the config file: %s, %v", data, err)
 		}
 	}
 }

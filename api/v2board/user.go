@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"encoding/json/v2"
@@ -43,7 +44,7 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		SetDoNotParseResponse(true).
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, panelRequestError(err)
 	}
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
@@ -68,13 +69,17 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	if userlist.Users == nil {
 		return nil, errors.New("missing users array")
 	}
-	for i, u := range userlist.Users {
-		if u.Uuid == "" || u.Id <= 0 {
-			return nil, fmt.Errorf("invalid user at index %d", i)
-		}
+	users := slices.DeleteFunc(userlist.Users, func(u UserInfo) bool {
+		return u.Id <= 0 || strings.TrimSpace(u.Uuid) == ""
+	})
+	if len(users) == 0 {
+		return nil, fmt.Errorf("no valid users in %d records", len(userlist.Users))
+	}
+	if skipped := len(userlist.Users) - len(users); skipped > 0 {
+		log.WithField("node_id", c.NodeId).Warnf("Skipped %d invalid user records", skipped)
 	}
 	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+	return users, nil
 }
 
 // GetUserAlive will fetch the alive_ip count for users
@@ -87,7 +92,7 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		Get(path)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return nil, panelRequestError(err)
 		}
 		c.AliveMap.Alive = make(map[int]int)
 		return c.AliveMap.Alive, nil
