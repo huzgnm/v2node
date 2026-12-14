@@ -2,11 +2,11 @@ package conf
 
 import (
 	"fmt"
-	"log"
 	"path/filepath"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	log "github.com/sirupsen/logrus"
 )
 
 func (p *Conf) Watch(filePath string, reload func()) error {
@@ -59,7 +59,7 @@ func watchConfig(path string, delay time.Duration, reload func()) (*fsnotify.Wat
 				if !ok {
 					return
 				}
-				log.Printf("File watcher error: %s", err)
+				log.WithError(err).Warn("File watcher error")
 			}
 		}
 	}()

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 )
 
 // EditJSON preserves unknown settings (including large numeric IDs) when the
@@ -33,7 +35,7 @@ func EditJSON(path string, create bool, edit func(map[string]any) error) error {
 			return fmt.Errorf("expected one JSON object in %s", path)
 		}
 	case create && os.IsNotExist(err):
-		doc["Log"] = map[string]any{"Level": "warning", "Output": "", "Access": "none"}
+		doc["Log"] = map[string]any{"Level": DefaultLogLevel, "Output": "", "Access": "none"}
 	default:
 		return err
 	}
@@ -53,13 +55,29 @@ func EditJSON(path string, create bool, edit func(map[string]any) error) error {
 	if err == nil {
 		err = f.Chmod(mode)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if runtime.GOOS == "linux" {
+		dir, err := os.Open(filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		defer dir.Close()
+		if err := dir.Sync(); err != nil {
+			return fmt.Errorf("config replaced but directory sync failed: %w", err)
+		}
+	}
+	return nil
 }
 
 // SameNodeID accepts integer IDs and their quoted form in hand-edited JSON.
@@ -72,6 +90,13 @@ func SameNodeID(value any, want int) bool {
 		id = v
 	default:
 		return false
+	}
+	// Accept hand-edited 61.0 without rounding fractional or large IDs.
+	if whole, frac, found := strings.Cut(id, "."); found {
+		if frac == "" || strings.Trim(frac, "0") != "" {
+			return false
+		}
+		id = whole
 	}
 	n, err := strconv.Atoi(id)
 	return err == nil && n == want

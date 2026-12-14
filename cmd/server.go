@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -41,8 +45,7 @@ func init() {
 	command.AddCommand(&serverCommand)
 }
 
-func serverHandle(_ *cobra.Command, _ []string) error {
-	showVersion()
+func serverHandle(_ *cobra.Command, _ []string) (result error) {
 	c := conf.New()
 	err := c.LoadFromPath(config)
 	log.SetFormatter(&log.TextFormatter{
@@ -53,8 +56,8 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("Load config file failed: %w", err)
 	}
-	if len(c.NodeConfigs) == 0 {
-		return fmt.Errorf("no nodes in %s", config)
+	if c.NodeConfigs == nil {
+		return fmt.Errorf("missing Nodes array in %s", config)
 	}
 	configureLog(c)
 	// Enable pprof if configured
@@ -84,8 +87,7 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	}
 	defer func() {
 		if v2core != nil {
-			_ = nodes.Close()
-			_ = v2core.Close()
+			result = errors.Join(result, stopServer(nodes.Close, v2core.Close, shutdownTimeout))
 		}
 	}()
 	//node
@@ -113,21 +115,20 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	// clear memory
 	runtime.GC()
 
-	osSignals := make(chan os.Signal, 1)
-	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(osSignals)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	var retry <-chan time.Time
 
 	for {
 		select {
-		case <-osSignals:
+		case <-ctx.Done():
 			log.Info("收到退出信号，正在关闭程序...")
 			return nil
 		case <-retry:
 		case <-reloadCh:
 		}
 		retry = nil
-		if err := reload(config, &nodes, &v2core); err != nil {
+		if err := reload(ctx, config, &nodes, &v2core); err != nil {
 			if v2core == nil {
 				return fmt.Errorf("restart failed: %w", err)
 			}
@@ -137,8 +138,32 @@ func serverHandle(_ *cobra.Command, _ []string) error {
 	}
 }
 
+const shutdownTimeout = 30 * time.Second
+
+// Use one budget for all nodes. A stuck callback must never run against a
+// closed core. On timeout the caller exits instead of starting a second core.
+func stopServer(stopNodes, stopCore func() error, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		nodeErr := stopNodes()
+		done <- errors.Join(nodeErr, stopCore())
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("shutdown exceeded %s", timeout)
+	}
+}
+
 func configureLog(c *conf.Conf) {
-	switch c.LogConfig.Level {
+	var output io.Writer = os.Stderr
+	switch strings.ToLower(c.LogConfig.Level) {
+	case "none", "":
+		log.SetLevel(log.PanicLevel)
+		output = io.Discard
 	case "debug":
 		log.SetLevel(log.DebugLevel)
 	case "info":
@@ -147,9 +172,13 @@ func configureLog(c *conf.Conf) {
 		log.SetLevel(log.WarnLevel)
 	case "error":
 		log.SetLevel(log.ErrorLevel)
+	default:
+		log.SetLevel(log.WarnLevel)
 	}
-	output := os.Stderr
-	if c.LogConfig.Output != "" {
+	if c.LogConfig.Output == "none" {
+		output = io.Discard
+	}
+	if output != io.Discard && c.LogConfig.Output != "" {
 		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			log.WithError(err).Error("Open log file failed, using stderr")
@@ -164,28 +193,27 @@ func configureLog(c *conf.Conf) {
 	}
 }
 
-func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
+func reload(ctx context.Context, config string, nodes **node.Node, v2core **core.V2Core) error {
 	// Resolve the new config and panel data before interrupting live traffic.
 	newConf := conf.New()
 	if err := newConf.LoadFromPath(config); err != nil {
 		return err
 	}
-	if len(newConf.NodeConfigs) == 0 {
-		return fmt.Errorf("no nodes in %s", config)
+	if newConf.NodeConfigs == nil {
+		return fmt.Errorf("missing Nodes array in %s", config)
 	}
-	newNodes, err := node.New(newConf.NodeConfigs)
+	newNodes, err := node.NewContext(ctx, newConf.NodeConfigs)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	oldCore := *v2core
 	// From this point the old instance can no longer serve. Propagate
 	// startup failures to the service manager instead of retrying in place.
 	*v2core = nil
-	if err := (*nodes).Close(); err != nil {
-		_ = oldCore.Close()
-		return err
-	}
-	if err := oldCore.Close(); err != nil {
+	if err := stopServer((*nodes).Close, oldCore.Close, shutdownTimeout); err != nil {
 		return err
 	}
 	configureLog(newConf)
@@ -197,9 +225,7 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	}
 
 	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
-		_ = newNodes.Close()
-		_ = newCore.Close()
-		return err
+		return errors.Join(err, stopServer(newNodes.Close, newCore.Close, shutdownTimeout))
 	}
 
 	*nodes = newNodes

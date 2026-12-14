@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 
+	log "github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -42,15 +44,18 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		SetDoNotParseResponse(true).
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, panelRequestError(err)
 	}
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
 	}
 	defer r.RawResponse.Body.Close()
 
-	if r.StatusCode() == 304 {
+	if r.StatusCode() == http.StatusNotModified && c.userEtag != "" {
 		return nil, nil
+	}
+	if r.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("get user list: http %d", r.StatusCode())
 	}
 	userlist := &UserListBody{}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
@@ -58,38 +63,23 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		if err := decoder.Decode(userlist); err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
 		}
-	} else {
-		dec := jsontext.NewDecoder(r.RawResponse.Body)
-		for {
-			tok, err := dec.ReadToken()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: %w", err)
-			}
-			if tok.Kind() == '"' && tok.String() == "users" {
-				break
-			}
-		}
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
-		}
-		if tok.Kind() != '[' {
-			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
-		}
-		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
-			}
-			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
-			}
-			userlist.Users = append(userlist.Users, u)
-		}
+	} else if err := json.UnmarshalRead(r.RawResponse.Body, userlist); err != nil {
+		return nil, fmt.Errorf("decode user list error: %w", err)
+	}
+	if userlist.Users == nil {
+		return nil, errors.New("missing users array")
+	}
+	users := slices.DeleteFunc(userlist.Users, func(u UserInfo) bool {
+		return u.Id <= 0 || strings.TrimSpace(u.Uuid) == ""
+	})
+	if len(users) == 0 {
+		return nil, fmt.Errorf("no valid users in %d records", len(userlist.Users))
+	}
+	if skipped := len(userlist.Users) - len(users); skipped > 0 {
+		log.WithField("node_id", c.NodeId).Warnf("Skipped %d invalid user records", skipped)
 	}
 	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+	return users, nil
 }
 
 // GetUserAlive will fetch the alive_ip count for users
@@ -102,7 +92,7 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		Get(path)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return nil, panelRequestError(err)
 		}
 		c.AliveMap.Alive = make(map[int]int)
 		return c.AliveMap.Alive, nil
@@ -113,7 +103,7 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 	}
 	defer r.RawResponse.Body.Close()
 	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
+		log.WithError(err).Warn("Invalid user alive list")
 		c.AliveMap.Alive = make(map[int]int)
 	}
 

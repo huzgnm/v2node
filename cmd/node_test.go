@@ -201,3 +201,22 @@ func TestAddPreservesReportKeyAndRejectsInvalidDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateIntegralDecimalNodeIDKeepsLogging(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	doc := `{"Log":{"Level":"warning","Output":"agent.log"},"Nodes":[{"NodeID":61.0,"ApiKey":"old"}]}`
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := add(t, path, 61, "new", ""); err != nil {
+		t.Fatal(err)
+	}
+	nodes := nodesOf(t, path)
+	if len(nodes) != 1 || nodes[0].(map[string]any)["ApiKey"] != "new" {
+		t.Fatalf("unexpected nodes: %v", nodes)
+	}
+	logConfig := readDoc(t, path)["Log"].(map[string]any)
+	if logConfig["Level"] != "warning" || logConfig["Output"] != "agent.log" {
+		t.Fatalf("logging changed: %v", logConfig)
+	}
+}

@@ -37,6 +37,24 @@ func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInf
 	return controller
 }
 
+// Fetch once before a reload stops the current listeners. Start uses this
+// snapshot, including the ETag held by the same panel client.
+func (c *Controller) prepareUsers(ctx context.Context) error {
+	users, err := c.apiClient.GetUserList(ctx)
+	if err != nil {
+		return fmt.Errorf("get user list error: %w", err)
+	}
+	if len(users) == 0 {
+		return errors.New("empty user list")
+	}
+	alive, err := c.apiClient.GetUserAlive(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get user alive list: %w", err)
+	}
+	c.userList, c.aliveMap = users, alive
+	return nil
+}
+
 // Start implement the Start() function of the service interface
 func (c *Controller) Start(x *core.V2Core) error {
 	// Init Core
@@ -51,17 +69,10 @@ func (c *Controller) Start(x *core.V2Core) error {
 		}
 		node = c.info
 	}
-	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
-	if err != nil {
-		return fmt.Errorf("get user list error: %s", err)
-	}
-	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
-	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
+	if c.userList == nil {
+		if err := c.prepareUsers(context.Background()); err != nil {
+			return err
+		}
 	}
 	c.tag = node.Tag
 

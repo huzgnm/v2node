@@ -17,11 +17,38 @@ The installer downloads a published release from `huzgnm/v2node`. Changes on
 Use the install command from the MosVPN panel for per-node reporting.
 Running it again merges by `NodeID` and preserves other nodes.
 
+## Logging on small VPS instances
+
+New configs and configs without a log section default to `"Level": "none"`
+and `"Access": "none"`. The old installer's complete default block
+`{"Level":"warning","Output":"","Access":"none"}` also disables agent and
+Xray logs on startup and reload. This works after a binary-only update
+without rewriting the file. A manually entered identical block has the
+same effect. Other explicit levels and file destinations are preserved.
+Heartbeats and traffic reports continue while logging is off.
+
+The installer discards stdout and sends stderr to the systemd journal on
+new installs and upgrades of the unmodified legacy unit. Startup errors
+and runtime crashes remain visible in `journalctl -u v2node.service`.
+Custom units and drop-ins are preserved. A binary-only update leaves the
+unit unchanged.
+
+For temporary warnings in the journal, replace the entire `Log` object
+with `{"Level":"warning"}` and ensure the service routes stderr to the
+journal. To turn logging off again, use
+`{"Level":"none","Output":"","Access":"none"}`. Systemd can still record
+service lifecycle events.
+
 By default, low-disk cleanup covers v2node log files and update leftovers.
-For dedicated hosts, set `V2NODE_MANAGE_HOST_LOGS=1` in the service environment
+For dedicated hosts, set `Environment=V2NODE_MANAGE_HOST_LOGS=1` under
+`[Service]` in a drop-in created with `systemctl edit v2node`
 to also configure journald limits and rsyslog filtering, and allow journal
 vacuuming and package cache cleanup if space is still low. Existing system
 settings from earlier installations are left in place.
+
+An explicit `"Nodes": []` stops all listeners and keeps the process idle.
+With file watching enabled, adding nodes resumes service. A missing or invalid
+node list is rejected during reload.
 
 ## 构建
 ``` bash

@@ -3,6 +3,7 @@ package panel
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -30,11 +31,22 @@ func New(c *conf.NodeConfig) (*Client, error) {
 	return newClient(c, resty.New())
 }
 
+// Startup errors go to stderr even with logging off. The request URL
+// contains the panel token, so report just the operation and cause.
+func panelRequestError(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return fmt.Errorf("%s panel: %w", requestErr.Op, requestErr.Err)
+	}
+	return err
+}
+
 func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
 	retryCount := conf.DefaultNodeRetryCount
 	if c.RetryCount != nil {
 		retryCount = *c.RetryCount
 	}
+	client.SetLogger(logrus.StandardLogger())
 	client.SetRetryCount(retryCount)
 	client.SetHeader("User-Agent", fmt.Sprintf("v2node go-resty/%s (https://github.com/go-resty/resty)", resty.Version))
 	if c.Timeout > 0 {

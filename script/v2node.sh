@@ -294,7 +294,11 @@ show_log() {
     if [[ x"${release}" == x"alpine" ]]; then
         echo -e "${red}alpine系统暂不支持日志查看${plain}\n" && exit 1
     else
-        journalctl -u v2node.service -e --no-pager -f
+        if [[ $(systemctl show v2node.service -p StandardOutput --value) == null && $(systemctl show v2node.service -p StandardError --value) == null ]]; then
+            echo "Journal output is disabled. See README for temporary logging or check v2node status."
+        else
+            journalctl -u v2node.service -e --no-pager -f
+        fi
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -416,7 +420,7 @@ restart_and_check() {
     fi
     sleep 2
     if ! check_status; then
-        echo "v2node failed to start. Check v2node log." >&2
+        echo "v2node failed to start. Check v2node status and the config. Logging is off by default." >&2
         return 1
     fi
     echo "v2node started"

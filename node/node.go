@@ -16,6 +16,10 @@ type Node struct {
 }
 
 func New(nodes []conf.NodeConfig) (*Node, error) {
+	return NewContext(context.Background(), nodes)
+}
+
+func NewContext(ctx context.Context, nodes []conf.NodeConfig) (*Node, error) {
 	n := &Node{
 		controllers: make([]*Controller, len(nodes)),
 		NodeInfos:   make([]*panel.NodeInfo, len(nodes)),
@@ -25,11 +29,14 @@ func New(nodes []conf.NodeConfig) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		info, err := p.GetNodeInfo(context.Background())
+		info, err := p.GetNodeInfo(ctx)
 		if err != nil {
 			return nil, err
 		}
 		n.controllers[i] = NewController(p, &node, info)
+		if err := n.controllers[i].prepareUsers(ctx); err != nil {
+			return nil, fmt.Errorf("prepare node %d: %w", node.NodeID, err)
+		}
 		n.NodeInfos[i] = info
 	}
 	return n, nil

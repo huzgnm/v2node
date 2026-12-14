@@ -7,7 +7,8 @@ import (
 )
 
 var command = &cobra.Command{
-	Use: "v2node",
+	Use:          "v2node",
+	SilenceUsage: true,
 }
 
 func Run() {
