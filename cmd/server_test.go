@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -50,7 +51,7 @@ func TestReloadKeepsCoreOnPreflightFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 		nodes, server := currentNodes, currentCore
-		if err := reload(path, &nodes, &server); err == nil || nodes != currentNodes || server != currentCore || server.Config == nil {
+		if err := reload(context.Background(), path, &nodes, &server); err == nil || nodes != currentNodes || server != currentCore || server.Config == nil {
 			t.Fatalf("reload error=%v, expected original nodes and core", err)
 		}
 	}
@@ -94,5 +95,96 @@ func TestLogCanBeEnabledAndDisabledOnReload(t *testing.T) {
 	data, err := os.ReadFile(c.LogConfig.Output)
 	if err != nil || !strings.Contains(string(data), "visible") || strings.Contains(string(data), "suppressed") {
 		t.Fatalf("unexpected output %q, %v", data, err)
+	}
+}
+
+func TestReloadKeepsAllNodesWhenSecondUserListFails(t *testing.T) {
+	const valid = `{"users":[{"id":1,"uuid":"2eef8601-31b4-4001-b3d4-7432fb74f942"}]}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"error with valid payload", http.StatusServiceUnavailable, valid},
+		{"empty user list", http.StatusOK, `{"users":[]}`},
+		{"missing user", http.StatusOK, `{"users":[null]}`},
+		{"truncated JSON", http.StatusOK, strings.TrimSuffix(valid, "}")},
+		{"unexpected not modified", http.StatusNotModified, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requested := make(chan string, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v2/server/config":
+					fmt.Fprint(w, `{"protocol":"vless","base_config":{"push_interval":10,"pull_interval":10}}`)
+				case "/api/v1/server/UniProxy/user":
+					id := r.URL.Query().Get("node_id")
+					requested <- id
+					if id == "2" {
+						w.WriteHeader(tc.status)
+						fmt.Fprint(w, tc.body)
+						return
+					}
+					fmt.Fprint(w, valid)
+				case "/api/v1/server/UniProxy/alivelist":
+					fmt.Fprint(w, `{"alive":{}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			path := filepath.Join(t.TempDir(), "config.json")
+			doc := fmt.Sprintf(`{"Nodes":[{"NodeID":1,"ApiHost":%q,"RetryCount":0},{"NodeID":2,"ApiHost":%q,"RetryCount":0}]}`, srv.URL, srv.URL)
+			if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			oldNodes, oldServer := &node.Node{}, core.New(conf.New())
+			nodes, server := oldNodes, oldServer
+			err := reload(context.Background(), path, &nodes, &server)
+			if err == nil || !strings.Contains(err.Error(), "prepare node 2") || nodes != oldNodes || server != oldServer || server.Config == nil {
+				t.Fatalf("old server should be intact, error=%v", err)
+			}
+			if len(requested) != 2 || <-requested != "1" || <-requested != "2" {
+				t.Fatal("expected exactly one user fetch per node")
+			}
+		})
+	}
+}
+
+func TestCancelReloadWhileFetchingUsers(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/config") {
+			fmt.Fprint(w, `{"protocol":"vless","base_config":{"push_interval":10,"pull_interval":10}}`)
+			return
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	doc := fmt.Sprintf(`{"Nodes":[{"NodeID":1,"ApiHost":%q,"Timeout":15,"RetryCount":0}]}`, srv.URL)
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	oldNodes, oldCore := &node.Node{}, core.New(conf.New())
+	nodes, server := oldNodes, oldCore
+	done := make(chan error, 1)
+	go func() { done <- reload(ctx, path, &nodes, &server) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing user list request")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || nodes != oldNodes || server != oldCore || server.Config == nil {
+			t.Fatalf("expected cancellation before shutdown, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reload did not honor cancellation")
 	}
 }

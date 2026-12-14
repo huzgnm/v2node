@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
-	"encoding/json/jsontext"
 	"encoding/json/v2"
 
 	log "github.com/sirupsen/logrus"
@@ -50,8 +50,11 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	}
 	defer r.RawResponse.Body.Close()
 
-	if r.StatusCode() == 304 {
+	if r.StatusCode() == http.StatusNotModified && c.userEtag != "" {
 		return nil, nil
+	}
+	if r.StatusCode() != http.StatusOK {
+		return nil, fmt.Errorf("get user list: http %d", r.StatusCode())
 	}
 	userlist := &UserListBody{}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
@@ -59,34 +62,15 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		if err := decoder.Decode(userlist); err != nil {
 			return nil, fmt.Errorf("decode user list error: %w", err)
 		}
-	} else {
-		dec := jsontext.NewDecoder(r.RawResponse.Body)
-		for {
-			tok, err := dec.ReadToken()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: %w", err)
-			}
-			if tok.Kind() == '"' && tok.String() == "users" {
-				break
-			}
-		}
-		tok, err := dec.ReadToken()
-		if err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
-		}
-		if tok.Kind() != '[' {
-			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
-		}
-		for dec.PeekKind() != ']' {
-			val, err := dec.ReadValue()
-			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
-			}
-			var u UserInfo
-			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
-			}
-			userlist.Users = append(userlist.Users, u)
+	} else if err := json.UnmarshalRead(r.RawResponse.Body, userlist); err != nil {
+		return nil, fmt.Errorf("decode user list error: %w", err)
+	}
+	if userlist.Users == nil {
+		return nil, errors.New("missing users array")
+	}
+	for i, u := range userlist.Users {
+		if u.Uuid == "" || u.Id <= 0 {
+			return nil, fmt.Errorf("invalid user at index %d", i)
 		}
 	}
 	c.userEtag = r.Header().Get("ETag")

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -114,21 +115,20 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 	// clear memory
 	runtime.GC()
 
-	osSignals := make(chan os.Signal, 1)
-	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(osSignals)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	var retry <-chan time.Time
 
 	for {
 		select {
-		case <-osSignals:
+		case <-ctx.Done():
 			log.Info("收到退出信号，正在关闭程序...")
 			return nil
 		case <-retry:
 		case <-reloadCh:
 		}
 		retry = nil
-		if err := reload(config, &nodes, &v2core); err != nil {
+		if err := reload(ctx, config, &nodes, &v2core); err != nil {
 			if v2core == nil {
 				return fmt.Errorf("restart failed: %w", err)
 			}
@@ -193,7 +193,7 @@ func configureLog(c *conf.Conf) {
 	}
 }
 
-func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
+func reload(ctx context.Context, config string, nodes **node.Node, v2core **core.V2Core) error {
 	// Resolve the new config and panel data before interrupting live traffic.
 	newConf := conf.New()
 	if err := newConf.LoadFromPath(config); err != nil {
@@ -202,8 +202,11 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	if newConf.NodeConfigs == nil {
 		return fmt.Errorf("missing Nodes array in %s", config)
 	}
-	newNodes, err := node.New(newConf.NodeConfigs)
+	newNodes, err := node.NewContext(ctx, newConf.NodeConfigs)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	oldCore := *v2core
