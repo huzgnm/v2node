@@ -219,3 +219,45 @@ func TestLegacyDefaultStartupErrorOmitsPanelToken(t *testing.T) {
 		t.Fatalf("expected a single startup error without a token, got %q", msg)
 	}
 }
+
+func TestReloadRejectsInvalidRemotePairBeforeShutdown(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "node.crt"), filepath.Join(dir, "node.key")
+	for _, path := range []string{cert, key} {
+		if err := os.WriteFile(path, []byte("unchanged"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		second := r.URL.Query().Get("node_id") == "2"
+		if strings.HasSuffix(r.URL.Path, "/config") {
+			if second {
+				fmt.Fprintf(w, `{"protocol":"vless","tls":1,"tls_settings":{"cert_mode":"remote","cert_file":%q,"key_file":%q,"tls_cert":"invalid","tls_key":"invalid"},"base_config":{"push_interval":10,"pull_interval":10}}`, cert, key)
+				return
+			}
+			fmt.Fprint(w, `{"protocol":"vless","base_config":{"push_interval":10,"pull_interval":10}}`)
+			return
+		}
+		if second {
+			t.Error("invalid remote pair should fail before fetching users")
+		}
+		fmt.Fprint(w, `{"users":[]}`)
+	}))
+	defer srv.Close()
+	path := filepath.Join(dir, "config.json")
+	doc := fmt.Sprintf(`{"Nodes":[{"NodeID":1,"ApiHost":%q},{"NodeID":2,"ApiHost":%q}]}`, srv.URL, srv.URL)
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldNodes, oldCore := &node.Node{}, core.New(conf.New())
+	nodes, server := oldNodes, oldCore
+	err := reload(context.Background(), path, &nodes, &server)
+	if err == nil || !strings.Contains(err.Error(), "prepare node 2: invalid remote certificate") || nodes != oldNodes || server != oldCore || server.Config == nil {
+		t.Fatalf("expected TLS failure before shutdown, got %v", err)
+	}
+	for _, path := range []string{cert, key} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "unchanged" {
+			t.Fatalf("preflight disturbed %s: %v", path, err)
+		}
+	}
+}

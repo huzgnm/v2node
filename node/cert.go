@@ -14,6 +14,7 @@ import (
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/file"
 )
 
@@ -27,6 +28,19 @@ func (c *Controller) renewCertTask(_ context.Context) error {
 	if err != nil {
 		log.WithField("tag", c.tag).Info("renew cert error: ", err)
 		return nil
+	}
+	return nil
+}
+
+func validateRemoteCert(cert *panel.CertInfo) error {
+	if cert.CertFile == "" || cert.KeyFile == "" {
+		return fmt.Errorf("cert file path or key file path not exist")
+	}
+	if cert.TlsCert == "" || cert.TlsKey == "" {
+		return fmt.Errorf("tls cert or tls key not exist")
+	}
+	if _, err := tls.X509KeyPair([]byte(cert.TlsCert), []byte(cert.TlsKey)); err != nil {
+		return fmt.Errorf("invalid remote certificate: %w", err)
 	}
 	return nil
 }
@@ -69,15 +83,6 @@ func (c *Controller) requestCert() error {
 			return fmt.Errorf("generate self cert error: %s", err)
 		}
 	case "remote":
-		if cert.CertFile == "" || cert.KeyFile == "" {
-			return fmt.Errorf("cert file path or key file path not exist")
-		}
-		if cert.TlsCert == "" || cert.TlsKey == "" {
-			return fmt.Errorf("tls cert or tls key not exist")
-		}
-		if _, err := tls.X509KeyPair([]byte(cert.TlsCert), []byte(cert.TlsKey)); err != nil {
-			return fmt.Errorf("invalid remote certificate: %w", err)
-		}
 		if err := os.WriteFile(cert.CertFile, []byte(cert.TlsCert), 0644); err != nil {
 			return fmt.Errorf("write remote cert error: %s", err)
 		}
