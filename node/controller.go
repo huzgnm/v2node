@@ -39,7 +39,13 @@ func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInf
 
 // Fetch once before a reload stops the current listeners. Start uses this
 // snapshot, including the ETag held by the same panel client.
-func (c *Controller) prepareUsers(ctx context.Context) error {
+func (c *Controller) prepare(ctx context.Context) error {
+	// Validate the panel pair before teardown. Only Start may write files.
+	if cert := c.info.Common.CertInfo; c.info.Security == panel.Tls && cert.CertMode == "remote" {
+		if err := validateRemoteCert(cert); err != nil {
+			return err
+		}
+	}
 	users, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
 		return fmt.Errorf("get user list error: %w", err)
@@ -74,7 +80,7 @@ func (c *Controller) Start(x *core.V2Core) error {
 		node = c.info
 	}
 	if c.userList == nil {
-		if err := c.prepareUsers(context.Background()); err != nil {
+		if err := c.prepare(context.Background()); err != nil {
 			return err
 		}
 	}
