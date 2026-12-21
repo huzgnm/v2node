@@ -43,6 +43,20 @@ func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
 	return false
 }
 
+// addCustomOutbound builds a panel outbound unless its tag already exists.
+// It reports false when the build fails.
+func addCustomOutbound(list []*core.OutboundHandlerConfig, outbound *coreConf.OutboundDetourConfig) ([]*core.OutboundHandlerConfig, bool) {
+	if hasOutboundWithTag(list, outbound.Tag) {
+		return list, true
+	}
+	built, err := outbound.Build()
+	if err != nil {
+		log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound, skipping its route rule")
+		return list, false
+	}
+	return append(list, built), true
+}
+
 func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
 	//dns
 	queryStrategy := "UseIPv4v6"
@@ -157,20 +171,17 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					"domain":      route.Match,
 					"outboundTag": outbound.Tag,
 				}
+				// A rule whose outbound failed to build would drop all matching
+				// traffic. Skip both so that traffic takes the default route.
+				var ok bool
+				if coreOutboundConfig, ok = addCustomOutbound(coreOutboundConfig, outbound); !ok {
+					continue
+				}
 				rawRule, err := json.Marshal(rule)
 				if err != nil {
 					continue
 				}
 				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
-				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
-					continue
-				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 			case "route_ip":
 				if route.ActionValue == nil {
 					continue
@@ -185,20 +196,17 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					"ip":          route.Match,
 					"outboundTag": outbound.Tag,
 				}
+				// A rule whose outbound failed to build would drop all matching
+				// traffic. Skip both so that traffic takes the default route.
+				var ok bool
+				if coreOutboundConfig, ok = addCustomOutbound(coreOutboundConfig, outbound); !ok {
+					continue
+				}
 				rawRule, err := json.Marshal(rule)
 				if err != nil {
 					continue
 				}
 				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
-				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
-					continue
-				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 			case "default_out":
 				if route.ActionValue == nil {
 					continue
@@ -213,20 +221,17 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 					"network":     "tcp,udp",
 					"outboundTag": outbound.Tag,
 				}
+				// A rule whose outbound failed to build would drop all matching
+				// traffic. Skip both so that traffic takes the default route.
+				var ok bool
+				if coreOutboundConfig, ok = addCustomOutbound(coreOutboundConfig, outbound); !ok {
+					continue
+				}
 				rawRule, err := json.Marshal(rule)
 				if err != nil {
 					continue
 				}
 				coreRouterConfig.RuleList = append(coreRouterConfig.RuleList, rawRule)
-				if hasOutboundWithTag(coreOutboundConfig, outbound.Tag) {
-					continue
-				}
-				custom_outbound, err := outbound.Build()
-				if err != nil {
-					log.WithError(err).WithField("outbound", outbound.Tag).Error("Failed to build outbound")
-					continue
-				}
-				coreOutboundConfig = append(coreOutboundConfig, custom_outbound)
 			default:
 				continue
 			}
