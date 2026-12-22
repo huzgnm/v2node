@@ -17,6 +17,7 @@ import (
 
 type Client struct {
 	client           *resty.Client
+	pushClient       *resty.Client // never retries, see ReportUserTraffic
 	APIHost          string
 	Token            string
 	NodeId           int
@@ -70,11 +71,12 @@ func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
 		"token":     c.Key,
 	})
 	return &Client{
-		client:   client,
-		Token:    c.Key,
-		APIHost:  c.APIHost,
-		NodeId:   c.NodeID,
-		UserList: &UserListBody{},
-		AliveMap: &AliveMap{},
+		client:     client,
+		pushClient: client.Clone().SetRetryCount(0),
+		Token:      c.Key,
+		APIHost:    c.APIHost,
+		NodeId:     c.NodeID,
+		UserList:   &UserListBody{},
+		AliveMap:   &AliveMap{},
 	}, nil
 }

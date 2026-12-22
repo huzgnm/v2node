@@ -1,6 +1,8 @@
 package core
 
 import (
+	"fmt"
+	"os"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
@@ -41,6 +43,16 @@ type UserMap struct {
 	mapLock sync.RWMutex
 }
 
+// ReportFault records a fault the process survives. Logging is off by default,
+// and an operator still needs to see why a rule or node is missing.
+func ReportFault(msg string, err error) {
+	if log.IsLevelEnabled(log.ErrorLevel) {
+		log.WithError(err).Error(msg)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s: %v\n", msg, err)
+}
+
 func New(config *conf.Conf) *V2Core {
 	core := &V2Core{
 		Config: config,
@@ -54,7 +66,11 @@ func New(config *conf.Conf) *V2Core {
 func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	v.access.Lock()
 	defer v.access.Unlock()
-	v.Server = getCore(v.Config, infos)
+	server, err := getCore(v.Config, infos)
+	if err != nil {
+		return err
+	}
+	v.Server = server
 	if err := v.Server.Start(); err != nil {
 		return err
 	}
@@ -71,6 +87,9 @@ func (v *V2Core) Close() error {
 	v.ihm = nil
 	v.ohm = nil
 	v.dispatcher = nil
+	if v.Server == nil {
+		return nil
+	}
 	err := v.Server.Close()
 	if err != nil {
 		return err
@@ -78,17 +97,47 @@ func (v *V2Core) Close() error {
 	return nil
 }
 
-func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
-	// Log Config
-	coreLogConfig := &coreConf.LogConfig{
-		LogLevel:  c.LogConfig.Level,
-		AccessLog: c.LogConfig.Access,
-		ErrorLog:  c.LogConfig.Output,
-	}
-	// Custom config
-	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos)
+// getCore builds the instance for the panel's rules. A bad rule must not stop
+// every node on the machine, so if the build fails it retries without the
+// items that fail on their own.
+func getCore(c *conf.Conf, infos []*panel.NodeInfo) (*core.Instance, error) {
+	custom := collectCustomConfig(infos)
+	server, err := newInstance(c, custom)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to build custom config")
+		ReportFault("Failed to create instance, checking the panel rules one by one", err)
+		server, err = newInstance(c, custom.usable(checkCustomConfig))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create core instance: %w", err)
+	}
+	log.Info("Xray Core Version: ", core.Version())
+	return server, nil
+}
+
+func checkCustomConfig(custom *customConfig) error {
+	server, err := newInstance(nil, custom)
+	if err != nil {
+		return err
+	}
+	return server.Close()
+}
+
+// newInstance builds an instance without starting it. A nil conf leaves the
+// log app out, so checking a rule does not open the log files.
+func newInstance(c *conf.Conf, custom *customConfig) (*core.Instance, error) {
+	dnsConfig, outBoundConfig, routeConfig, err := custom.build()
+	if err != nil {
+		return nil, err
+	}
+	var apps []*serial.TypedMessage
+	if c != nil {
+		// Log Config
+		coreLogConfig := &coreConf.LogConfig{
+			LogLevel:  c.LogConfig.Level,
+			AccessLog: c.LogConfig.Access,
+			ErrorLog:  c.LogConfig.Output,
+		}
+		apps = append(apps, serial.ToTypedMessage(coreLogConfig.Build()))
 	}
 	// Inbound config
 	var inBoundConfig []*core.InboundHandlerConfig
@@ -108,8 +157,7 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	policyConfig, _ := corePolicyConfig.Build()
 	// Build Xray conf
 	config := &core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(coreLogConfig.Build()),
+		App: append(apps,
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&stats.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
@@ -117,14 +165,9 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 			serial.ToTypedMessage(policyConfig),
 			serial.ToTypedMessage(dnsConfig),
 			serial.ToTypedMessage(routeConfig),
-		},
+		),
 		Inbound:  inBoundConfig,
 		Outbound: outBoundConfig,
 	}
-	server, err := core.New(config)
-	if err != nil {
-		log.WithField("err", err).Panic("failed to create instance")
-	}
-	log.Info("Xray Core Version: ", core.Version())
-	return server
+	return core.New(config)
 }

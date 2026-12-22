@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -25,7 +26,11 @@ type Controller struct {
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
+	backlog                 backlog
+	retryAfter              time.Time // earliest next Start after a failed cert request
 }
+
+const certRetryInterval = 10 * time.Minute
 
 // NewController return a Node controller with default parameters.
 func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInfo) *Controller {
@@ -65,11 +70,11 @@ func (c *Controller) prepare(ctx context.Context) error {
 	return nil
 }
 
-// Start implement the Start() function of the service interface
-func (c *Controller) Start(x *core.V2Core) error {
+// Start implement the Start() function of the service interface. On failure it
+// leaves nothing behind in the core or limiter, so it can be called again.
+func (c *Controller) Start(x *core.V2Core) (err error) {
 	// Init Core
 	c.server = x
-	var err error
 	// First fetch Node Info
 	node := c.info
 	if node == nil {
@@ -89,9 +94,22 @@ func (c *Controller) Start(x *core.V2Core) error {
 	// add limiter
 	l := limiter.AddLimiter(c.info.Type, c.tag, c.userList, c.aliveMap)
 	c.limiter = l
+	inbound := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		if inbound {
+			_ = c.server.DelNode(c.tag)
+		}
+		limiter.DeleteLimiter(c.tag)
+		c.limiter = nil
+	}()
 	if node.Security == panel.Tls {
 		err = c.requestCert()
 		if err != nil {
+			// Certificate authorities limit failed requests.
+			c.retryAfter = time.Now().Add(certRetryInterval)
 			return fmt.Errorf("request cert error: %s", err)
 		}
 	}
@@ -100,6 +118,7 @@ func (c *Controller) Start(x *core.V2Core) error {
 	if err != nil {
 		return fmt.Errorf("add new node error: %s", err)
 	}
+	inbound = true
 	added, err := c.server.AddUsers(&core.AddUsersParams{
 		Tag:      c.tag,
 		Users:    c.userList,
@@ -108,7 +127,9 @@ func (c *Controller) Start(x *core.V2Core) error {
 	if err != nil {
 		return fmt.Errorf("add users error: %s", err)
 	}
-	log.WithField("tag", c.tag).Infof("Added %d new users", added)
+	l.UpdateUser(c.tag, nil, subtractUsers(c.userList, added), nil)
+	c.userList = added
+	log.WithField("tag", c.tag).Infof("Added %d new users", len(added))
 	c.info = node
 	c.startTasks(node)
 	return nil
@@ -130,6 +151,9 @@ func (c *Controller) Close() error {
 	}
 	limiter.DeleteLimiter(c.tag)
 	err := c.server.DelNode(c.tag)
+	// The reporting task has ended. Keep what was counted since its last run.
+	rest, _ := c.server.GetUserTrafficSlice(c.tag, 0)
+	c.backlog.add(rest)
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)
 	}

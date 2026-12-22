@@ -2,7 +2,9 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
+	"slices"
 	"strings"
 
 	log "github.com/sirupsen/logrus"
@@ -57,7 +59,81 @@ func addCustomOutbound(list []*core.OutboundHandlerConfig, outbound *coreConf.Ou
 	return append(list, built), true
 }
 
+// customConfig holds what the panel routes add to the core. The first DNS
+// server, router rule and three outbounds are built in, the rest is remote.
+type customConfig struct {
+	dns       *coreConf.DNSConfig
+	outbounds []*core.OutboundHandlerConfig
+	router    *coreConf.RouterConfig
+}
+
+const builtinOutbounds = 3
+
+func (c *customConfig) build() (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
+	dnsConfig, err := c.dns.Build()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	routerConfig, err := c.router.Build()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return dnsConfig, c.outbounds, routerConfig, nil
+}
+
+// usable returns a copy without the panel items that check rejects. Each item
+// is checked on its own, so this only runs after the full config has failed.
+func (c *customConfig) usable(check func(*customConfig) error) *customConfig {
+	base := func() *customConfig {
+		dns, router := *c.dns, *c.router
+		dns.Servers = slices.Clone(c.dns.Servers[:1])
+		router.RuleList = slices.Clone(c.router.RuleList[:1])
+		return &customConfig{&dns, slices.Clone(c.outbounds[:builtinOutbounds]), &router}
+	}
+	out := base()
+	for _, server := range c.dns.Servers[1:] {
+		try := base()
+		try.dns.Servers = append(try.dns.Servers, server)
+		if err := check(try); err != nil {
+			ReportFault("Skipping a DNS rule from the panel", err)
+			continue
+		}
+		out.dns.Servers = append(out.dns.Servers, server)
+	}
+	for _, outbound := range c.outbounds[builtinOutbounds:] {
+		try := base()
+		try.outbounds = append(try.outbounds, outbound)
+		if err := check(try); err != nil {
+			ReportFault(fmt.Sprintf("Skipping outbound %q from the panel", outbound.Tag), err)
+			continue
+		}
+		out.outbounds = append(out.outbounds, outbound)
+	}
+	for _, raw := range c.router.RuleList[1:] {
+		var target struct {
+			OutboundTag string `json:"outboundTag"`
+		}
+		_ = json.Unmarshal(raw, &target)
+		// Without its outbound, a rule would drop everything it matches.
+		if !hasOutboundWithTag(out.outbounds, target.OutboundTag) {
+			continue
+		}
+		try := base()
+		try.router.RuleList = append(try.router.RuleList, raw)
+		if err := check(try); err != nil {
+			ReportFault("Skipping a route rule from the panel", err)
+			continue
+		}
+		out.router.RuleList = append(out.router.RuleList, raw)
+	}
+	return out
+}
+
 func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
+	return collectCustomConfig(infos).build()
+}
+
+func collectCustomConfig(infos []*panel.NodeInfo) *customConfig {
 	//dns
 	queryStrategy := "UseIPv4v6"
 	if !hasPublicIPv6() {
@@ -237,13 +313,5 @@ func GetCustomConfig(infos []*panel.NodeInfo) (*dns.Config, []*core.OutboundHand
 			}
 		}
 	}
-	DnsConfig, err := coreDnsConfig.Build()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	RouterConfig, err := coreRouterConfig.Build()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return DnsConfig, coreOutboundConfig, RouterConfig, nil
+	return &customConfig{dns: coreDnsConfig, outbounds: coreOutboundConfig, router: coreRouterConfig}
 }

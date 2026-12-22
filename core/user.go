@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
@@ -41,10 +43,12 @@ func (v *V2Core) GetUserManager(tag string) (proxy.UserManager, error) {
 	return userManager, nil
 }
 
-func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
+// DelUsers removes the users and returns those that are gone. One failure does
+// not keep the others on the node.
+func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) (removed []panel.UserInfo, err error) {
 	userManager, err := vc.GetUserManager(tag)
 	if err != nil {
-		return fmt.Errorf("get user manager error: %s", err)
+		return nil, fmt.Errorf("get user manager error: %s", err)
 	}
 	var user string
 	vc.users.mapLock.Lock()
@@ -52,10 +56,13 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	for i := range users {
 		user = format.UserTag(tag, users[i].Uuid)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = userManager.RemoveUser(ctx, user)
+		err := userManager.RemoveUser(ctx, user)
+		// The core also fails when the user is already gone.
+		present := err != nil && userManager.GetUser(ctx, user) != nil
 		cancel()
-		if err != nil {
-			return err
+		if present {
+			log.WithError(err).WithField("tag", tag).Errorf("Delete user %d failed", users[i].Id)
+			continue
 		}
 		delete(vc.users.uidMap, user)
 		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
@@ -63,8 +70,9 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 			tc.Delete(user)
 		}
 		vc.dispatcher.UnregisterUser(user)
+		removed = append(removed, users[i])
 	}
-	return nil
+	return removed, nil
 }
 
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
@@ -102,12 +110,11 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 	return nil, nil
 }
 
-func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
+// AddUsers adds the users and returns those the core accepted. A record the
+// core rejects, such as a malformed UUID, does not keep the others out.
+func (v *V2Core) AddUsers(p *AddUsersParams) (added []panel.UserInfo, err error) {
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
-	for i := range p.Users {
-		v.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -117,6 +124,14 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	case "trojan":
 		users = buildTrojanUsers(p.Tag, p.Users)
 	case "shadowsocks":
+		// The 2022 ciphers cut their key out of the UUID.
+		p.Users = slices.DeleteFunc(slices.Clone(p.Users), func(u panel.UserInfo) bool {
+			short := p.Common.ServerKey != "" && len(u.Uuid) < ss2022KeyLength(p.Common.Cipher)
+			if short {
+				log.WithField("tag", p.Tag).Errorf("Add user %d failed: UUID is too short", u.Id)
+			}
+			return short
+		})
 		users = buildSSUsers(p.Tag,
 			p.Users,
 			p.Common.Cipher,
@@ -128,26 +143,29 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	case "anytls":
 		users = buildAnyTLSUsers(p.Tag, p.Users)
 	default:
-		return 0, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
+		return nil, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
 	}
 	man, err := v.GetUserManager(p.Tag)
 	if err != nil {
-		return 0, fmt.Errorf("get user manager error: %s", err)
+		return nil, fmt.Errorf("get user manager error: %s", err)
 	}
-	for _, u := range users {
+	added = make([]panel.UserInfo, 0, len(users))
+	for i, u := range users {
 		mUser, err := u.ToMemoryUser()
-		if err != nil {
-			return 0, err
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err = man.AddUser(ctx, mUser)
+			cancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = man.AddUser(ctx, mUser)
-		cancel()
 		if err != nil {
-			return 0, err
+			log.WithError(err).WithField("tag", p.Tag).Errorf("Add user %d failed", p.Users[i].Id)
+			continue
 		}
+		v.users.uidMap[u.Email] = p.Users[i].Id
 		v.dispatcher.RegisterUser(mUser)
+		added = append(added, p.Users[i])
 	}
-	return len(users), nil
+	return added, nil
 }
 
 func buildVmessUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
@@ -229,15 +247,7 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			Account: serial.ToTypedMessage(ssAccount),
 		}
 	} else {
-		var keyLength int
-		switch cypher {
-		case "2022-blake3-aes-128-gcm":
-			keyLength = 16
-		case "2022-blake3-aes-256-gcm":
-			keyLength = 32
-		case "2022-blake3-chacha20-poly1305":
-			keyLength = 32
-		}
+		keyLength := ss2022KeyLength(cypher)
 		ssAccount := &shadowsocks_2022.Account{
 			Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),
 		}
@@ -247,6 +257,16 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			Account: serial.ToTypedMessage(ssAccount),
 		}
 	}
+}
+
+func ss2022KeyLength(cypher string) int {
+	switch cypher {
+	case "2022-blake3-aes-128-gcm":
+		return 16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		return 32
+	}
+	return 0
 }
 
 func getCipherFromString(c string) shadowsocks.CipherType {

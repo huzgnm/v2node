@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"encoding/json/v2"
 
@@ -74,8 +76,15 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	if userlist.Users == nil {
 		return nil, errors.New("missing users array")
 	}
+	seen := make(map[string]struct{}, len(userlist.Users))
 	users := slices.DeleteFunc(userlist.Users, func(u UserInfo) bool {
-		return u.Id <= 0 || strings.TrimSpace(u.Uuid) == ""
+		if u.Id <= 0 || strings.TrimSpace(u.Uuid) == "" {
+			return true
+		}
+		// The UUID identifies the user on the node. Keep its first record.
+		_, dup := seen[u.Uuid]
+		seen[u.Uuid] = struct{}{}
+		return dup
 	})
 	if len(users) == 0 && len(userlist.Users) != 0 {
 		return nil, fmt.Errorf("no valid users in %d records", len(userlist.Users))
@@ -127,22 +136,50 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
+// ErrTrafficMaybeAccepted marks a report whose outcome is unknown: the panel
+// received it in full but did not answer in time.
+var ErrTrafficMaybeAccepted = errors.New("the panel may have accepted the traffic")
+
+// ReportUserTraffic reports the user traffic in a single attempt. The panel
+// adds every report to the bill, so a report must only be sent again when it
+// was certainly not accepted, that is unless ErrTrafficMaybeAccepted.
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				sent.Store(true)
+			}
+		},
+	})
+	r, err := c.pushClient.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
 	if err != nil {
+		err = panelRequestError(err)
+		if sent.Load() {
+			return fmt.Errorf("%w: %w", ErrTrafficMaybeAccepted, err)
+		}
 		return err
 	}
-	return nil
+	if r.IsSuccess() {
+		return nil
+	}
+	err = fmt.Errorf("report user traffic: http %d", r.StatusCode())
+	switch r.StatusCode() {
+	// A proxy gave up waiting for a panel that did get the report. 520 and
+	// 524 come from Cloudflare.
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout, 520, 524:
+		return fmt.Errorf("%w: %w", ErrTrafficMaybeAccepted, err)
+	}
+	return err
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
