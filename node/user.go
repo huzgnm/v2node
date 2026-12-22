@@ -20,8 +20,8 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 		return err
 	}
 	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, reportmin)
-	if len(userTraffic) > 0 {
-		err = sendTraffic(ctx, c.apiClient, userTraffic)
+	c.backlog.add(userTraffic)
+	if sent, err := c.pushBacklog(ctx); err != nil || sent > 0 {
 		if err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
@@ -31,7 +31,7 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 				return err
 			}
 		} else {
-			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
+			log.WithField("tag", c.tag).Infof("Report %d users traffic", sent)
 			//log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)
 		}
 	}

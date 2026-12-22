@@ -5,18 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
+	"github.com/wyx2685/v2node/limiter"
 	"github.com/wyx2685/v2node/node"
 )
 
@@ -258,6 +261,69 @@ func TestReloadRejectsInvalidRemotePairBeforeShutdown(t *testing.T) {
 	for _, path := range []string{cert, key} {
 		if data, err := os.ReadFile(path); err != nil || string(data) != "unchanged" {
 			t.Fatalf("preflight disturbed %s: %v", path, err)
+		}
+	}
+}
+
+func TestReloadKeepsOtherNodesWhenOneCannotStart(t *testing.T) {
+	var ports [3]int // node 1, node 2, taken by another program
+	for i := range ports {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ports[i] = ln.Addr().(*net.TCPAddr).Port
+		if i == 2 {
+			defer ln.Close()
+		} else {
+			ln.Close()
+		}
+	}
+	var broken atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/config") {
+			fmt.Fprint(w, `{"users":[]}`)
+			return
+		}
+		port, routes := ports[0], "[]"
+		if r.URL.Query().Get("node_id") == "2" {
+			port = ports[1]
+			if broken.Load() {
+				port, routes = ports[2], `[{"id":1,"match":["1.2.3.4/99"],"action":"block_ip"}]`
+			}
+		}
+		fmt.Fprintf(w, `{"protocol":"vless","network":"tcp","listen_ip":"127.0.0.1","server_port":%d,"routes":%s,"base_config":{"push_interval":600,"pull_interval":600}}`, port, routes)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "config.json")
+	doc := fmt.Sprintf(`{"Nodes":[{"NodeID":1,"ApiHost":%q},{"NodeID":2,"ApiHost":%q}]}`, srv.URL, srv.URL)
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	limiter.Init()
+	nodes, server := &node.Node{}, core.New(conf.New())
+	server.ReloadCh = make(chan struct{}, 1)
+	if err := server.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if server != nil {
+			nodes.Close()
+			server.Close()
+		}
+	}()
+	for _, state := range []bool{false, true, false} {
+		broken.Store(state)
+		if err := reload(context.Background(), path, &nodes, &server); err != nil {
+			t.Fatalf("broken=%v: %v", state, err)
+		}
+		conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", ports[0]), time.Second)
+		if err != nil {
+			t.Fatalf("broken=%v: node 1 went down: %v", state, err)
+		}
+		conn.Close()
+		if nodes.HasFailed() != state {
+			t.Fatalf("broken=%v: HasFailed=%v", state, nodes.HasFailed())
 		}
 	}
 }

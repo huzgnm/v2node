@@ -1,12 +1,17 @@
 package core
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/core"
+	"google.golang.org/protobuf/proto"
 )
 
 func routeWith(action, value string, match ...string) panel.Route {
@@ -73,5 +78,52 @@ func TestCustomRouteSkipsRuleWhenOutboundFails(t *testing.T) {
 	}
 	if err := v.Close(); err != nil {
 		t.Fatalf("core close: %v", err)
+	}
+}
+
+func TestCoreStartsWithoutBadPanelRules(t *testing.T) {
+	dir := t.TempDir()
+	list, err := proto.Marshal(&geodata.GeoSiteList{Entry: []*geodata.GeoSite{{
+		Code: "CN", Domain: []*geodata.Domain{{Type: geodata.Domain_Domain, Value: "example.cn"}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "geosite.dat"), list, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XRAY_LOCATION_ASSET", dir)
+	const badKey = `{"tag":"bad_key","protocol":"shadowsocks","settings":{"address":"192.0.2.1","port":8388,"method":"2022-blake3-aes-128-gcm","password":"bad"}}`
+	for name, bad := range map[string]panel.Route{
+		"missing geosite list": routeWith("block", "", "geosite:not-in-this-file"),
+		"invalid IP":           routeWith("block_ip", "", "1.2.3.4/99"),
+		"invalid port":         routeWith("block_port", "", "abc"),
+		"invalid regexp":       routeWith("block", "", "regexp:("),
+		"outbound without tag": routeWith("route", `{"protocol":"freedom"}`, "domain:example.org"),
+		"unusable outbound":    routeWith("default_out", badKey),
+		"invalid DNS domain":   routeWith("dns", "192.0.2.53", "regexp:("),
+	} {
+		t.Run(name, func(t *testing.T) {
+			infos := []*panel.NodeInfo{
+				{Tag: "one", Common: &panel.CommonNode{Routes: []panel.Route{bad}}},
+				{Tag: "two", Common: &panel.CommonNode{Routes: []panel.Route{
+					routeWith("block", "", "geosite:cn"),
+					routeWith("route", flatSocks, "domain:example.com"),
+				}}},
+			}
+			v := New(conf.New())
+			if err := v.Start(infos); err != nil {
+				t.Fatalf("a bad rule stopped the core: %v", err)
+			}
+			defer v.Close()
+			if v.ohm.GetHandler("flat_socks") == nil || v.ohm.GetHandler("bad_key") != nil {
+				t.Fatal("unexpected outbounds")
+			}
+			good := collectCustomConfig(infos[1:])
+			kept := collectCustomConfig(infos).usable(checkCustomConfig)
+			if !reflect.DeepEqual(kept.router.RuleList, good.router.RuleList) || len(kept.dns.Servers) != 1 {
+				t.Fatalf("kept rules %s, want %s", kept.router.RuleList, good.router.RuleList)
+			}
+		})
 	}
 }

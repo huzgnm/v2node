@@ -109,40 +109,70 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	if newU == nil {
 		return nil
 	}
+	c.applyUserList(newU)
+	return nil
+}
+
+// applyUserList moves the node to the panel's list. c.userList always records
+// what the core really holds, so after a failure the next list is compared
+// with the actual state and the remaining users still get in or out.
+func (c *Controller) applyUserList(newU []panel.UserInfo) {
 	deleted, added, modified := compareUserList(c.userList, newU)
+	wantDeleted, wantAdded := deleted, added
+	var err error
 	if len(deleted) > 0 {
 		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
+		deleted, err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
-			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Delete users failed")
-			return nil
 		}
+	}
+	if len(deleted) < len(wantDeleted) {
+		c.apiClient.ResetUserETag()
 	}
 	if len(added) > 0 {
 		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
+		added, err = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
 		})
 		if err != nil {
+			// Try the whole list again. Records rejected one by one stay out
+			// until the panel changes the list.
 			c.apiClient.ResetUserETag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Add users failed")
-			return nil
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 || len(modified) > 0 {
 		// update Limiter
 		c.limiter.UpdateUser(c.tag, added, deleted, modified)
 	}
-	c.userList = newU
+	missing, present := subtractUsers(wantAdded, added), subtractUsers(wantDeleted, deleted)
+	c.userList = append(subtractUsers(newU, missing), present...)
 	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
-	return nil
+}
+
+// subtractUsers returns the users in list whose UUID is not in remove.
+func subtractUsers(list, remove []panel.UserInfo) []panel.UserInfo {
+	if len(remove) == 0 {
+		return list
+	}
+	skip := make(map[string]struct{}, len(remove))
+	for _, u := range remove {
+		skip[u.Uuid] = struct{}{}
+	}
+	rest := make([]panel.UserInfo, 0, len(list))
+	for _, u := range list {
+		if _, ok := skip[u.Uuid]; !ok {
+			rest = append(rest, u)
+		}
+	}
+	return rest
 }

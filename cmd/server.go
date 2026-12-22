@@ -89,6 +89,7 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 		if v2core != nil {
 			result = errors.Join(result, stopServer(nodes.Close, v2core.Close, shutdownTimeout))
 		}
+		nodes.FlushTraffic(flushTimeout)
 	}()
 	//node
 	err = nodes.Start(c.NodeConfigs, v2core)
@@ -118,6 +119,8 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var retry <-chan time.Time
+	nodeRetry := time.NewTicker(nodeRetryInterval)
+	defer nodeRetry.Stop()
 
 	for {
 		select {
@@ -126,6 +129,10 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 			return nil
 		case <-retry:
 		case <-reloadCh:
+		case <-nodeRetry.C:
+			if !nodes.HasFailed() || !nodes.RetryFailed(ctx, v2core) {
+				continue
+			}
 		}
 		retry = nil
 		if err := reload(ctx, config, &nodes, &v2core); err != nil {
@@ -138,7 +145,11 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 	}
 }
 
-const shutdownTimeout = 30 * time.Second
+const (
+	shutdownTimeout   = 30 * time.Second
+	flushTimeout      = 5 * time.Second
+	nodeRetryInterval = 30 * time.Second
+)
 
 // Use one budget for all nodes. A stuck callback must never run against a
 // closed core. On timeout the caller exits instead of starting a second core.
@@ -221,13 +232,16 @@ func reload(ctx context.Context, config string, nodes **node.Node, v2core **core
 	// Reattach reload channel
 	newCore.ReloadCh = oldCore.ReloadCh
 	if err := newCore.Start(newNodes.NodeInfos); err != nil {
-		return err
+		return errors.Join(err, newCore.Close())
 	}
 
 	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
 		return errors.Join(err, stopServer(newNodes.Close, newCore.Close, shutdownTimeout))
 	}
 
+	newNodes.AdoptTraffic(*nodes)
+	// Only nodes that left the config still have something to report.
+	(*nodes).FlushTraffic(flushTimeout)
 	*nodes = newNodes
 	*v2core = newCore
 
