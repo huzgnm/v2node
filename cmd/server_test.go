@@ -314,8 +314,13 @@ func TestReloadKeepsOtherNodesWhenOneCannotStart(t *testing.T) {
 	}()
 	for _, state := range []bool{false, true, false} {
 		broken.Store(state)
+		// Another node saw the same change while this reload was starting.
+		server.ReloadCh <- struct{}{}
 		if err := reload(context.Background(), path, &nodes, &server); err != nil {
 			t.Fatalf("broken=%v: %v", state, err)
+		}
+		if len(server.ReloadCh) != 0 {
+			t.Fatalf("broken=%v: a second reload would follow", state)
 		}
 		conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", ports[0]), time.Second)
 		if err != nil {
