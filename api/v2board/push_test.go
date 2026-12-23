@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,5 +106,44 @@ func TestUserListKeepsFirstOfDuplicateUUIDs(t *testing.T) {
 	users, err := c.GetUserList(context.Background())
 	if err != nil || !slices.Equal(users, []UserInfo{{Id: 1, Uuid: "a"}, {Id: 3, Uuid: "b"}}) {
 		t.Fatalf("users=%v err=%v", users, err)
+	}
+}
+
+// The panel closes an idle connection at the moment the next report goes out.
+func TestReportIsNotLostWhenPanelClosesIdleConnection(t *testing.T) {
+	var accepted atomic.Int32
+	var seen sync.Map
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, reused := seen.LoadOrStore(r.RemoteAddr, true); reused {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/push") {
+			_, _ = io.Copy(io.Discard, r.Body)
+			accepted.Add(1)
+		}
+		_, _ = io.WriteString(w, `{"alive":{}}`)
+	}))
+	defer srv.Close()
+	c, err := New(&conf.NodeConfig{APIHost: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another call leaves an idle connection behind, and so may a report.
+	if _, err := c.GetUserAlive(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if err := c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 1, Upload: 1}}); err != nil {
+			t.Fatalf("report %d: %v", i+1, err)
+		}
+	}
+	if accepted.Load() != 3 {
+		t.Fatalf("panel accepted %d of 3 reports", accepted.Load())
 	}
 }

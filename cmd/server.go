@@ -101,11 +101,13 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 	// uses to hand this node work — the reply to each report carries any pending
 	// command, so the node needs no inbound port.
 	report.Start(config)
+	// Kept apart from reloadCh, which a reload empties.
+	configCh := make(chan struct{}, 1)
 	if watch {
 		// On file change, just signal reload; do not run reload concurrently here
 		err = c.Watch(config, func() {
 			select {
-			case reloadCh <- struct{}{}:
+			case configCh <- struct{}{}:
 			default: // drop if a reload is already queued
 			}
 		})
@@ -129,6 +131,7 @@ func serverHandle(_ *cobra.Command, _ []string) (result error) {
 			return nil
 		case <-retry:
 		case <-reloadCh:
+		case <-configCh:
 		case <-nodeRetry.C:
 			if !nodes.HasFailed() || !nodes.RetryFailed(ctx, v2core) {
 				continue
@@ -226,6 +229,13 @@ func reload(ctx context.Context, config string, nodes **node.Node, v2core **core
 	*v2core = nil
 	if err := stopServer((*nodes).Close, oldCore.Close, shutdownTimeout); err != nil {
 		return err
+	}
+	// A panel change shared by several nodes makes each of them ask for a
+	// reload. This one covers them all: the old monitors have ended, and the
+	// new ones compare the panel with the data fetched above.
+	select {
+	case <-oldCore.ReloadCh:
+	default:
 	}
 	configureLog(newConf)
 	newCore := core.New(newConf)

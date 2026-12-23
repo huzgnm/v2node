@@ -17,7 +17,7 @@ import (
 
 type Client struct {
 	client           *resty.Client
-	pushClient       *resty.Client // never retries, see ReportUserTraffic
+	pushClient       *resty.Client // see newPushClient
 	APIHost          string
 	Token            string
 	NodeId           int
@@ -29,7 +29,25 @@ type Client struct {
 }
 
 func New(c *conf.NodeConfig) (*Client, error) {
-	return newClient(c, resty.New())
+	client, err := newClient(c, resty.New())
+	if err != nil {
+		return nil, err
+	}
+	client.pushClient, err = newPushClient(c)
+	return client, err
+}
+
+// newPushClient makes one attempt per report, each on a new connection. The
+// panel may close an idle connection just as a report goes out on it. That
+// looks the same as a report whose answer got lost, which is never sent again.
+func newPushClient(c *conf.NodeConfig) (*resty.Client, error) {
+	client := configureClient(c, resty.New()).SetRetryCount(0)
+	transport, err := client.Transport()
+	if err != nil {
+		return nil, err
+	}
+	transport.DisableKeepAlives = true
+	return client, nil
 }
 
 // Startup errors go to stderr even with logging off. The request URL
@@ -43,6 +61,17 @@ func panelRequestError(err error) error {
 }
 
 func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
+	return &Client{
+		client:   configureClient(c, client),
+		Token:    c.Key,
+		APIHost:  c.APIHost,
+		NodeId:   c.NodeID,
+		UserList: &UserListBody{},
+		AliveMap: &AliveMap{},
+	}, nil
+}
+
+func configureClient(c *conf.NodeConfig, client *resty.Client) *resty.Client {
 	retryCount := conf.DefaultNodeRetryCount
 	if c.RetryCount != nil {
 		retryCount = *c.RetryCount
@@ -70,13 +99,5 @@ func newClient(c *conf.NodeConfig, client *resty.Client) (*Client, error) {
 		"node_id":   strconv.Itoa(c.NodeID),
 		"token":     c.Key,
 	})
-	return &Client{
-		client:     client,
-		pushClient: client.Clone().SetRetryCount(0),
-		Token:      c.Key,
-		APIHost:    c.APIHost,
-		NodeId:     c.NodeID,
-		UserList:   &UserListBody{},
-		AliveMap:   &AliveMap{},
-	}, nil
+	return client
 }
