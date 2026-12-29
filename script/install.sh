@@ -222,23 +222,19 @@ install_base() {
     fi
 }
 
-# Whether the v2node installed as $1 belongs to somebody else. When adding a
-# node, ours is the one that already serves the same panel. Otherwise ours is
-# the one that comes from this repository.
+# Whether the v2node installed as $1 belongs to somebody else. One that comes
+# from this repository is always ours: updating or adding a node must never
+# create a second copy on our own machines.
 foreign_instance() {
     local bin="/usr/local/$1/v2node" conf="/etc/$1/config.json" menu="/usr/bin/$1"
     local unit="/etc/systemd/system/$1.service" init="/etc/init.d/$1" host="${API_HOST_ARG%/}"
-    if [[ -n "$host" && -f "$conf" ]]; then
-        if grep -qF -e "\"$host\"" -e "\"$host/\"" -e "\"$API_KEY_ARG\"" "$conf"; then return 1; fi
-        if grep -qi '"ApiHost"' "$conf"; then return 0; fi
-    fi
-    if [[ -e "$bin" ]]; then
-        if grep -aqF 'huzgnm/v2node' "$bin"; then return 1; fi
-        return 0
-    fi
-    # Our uninstaller leaves only the menu script behind.
+    # Our uninstaller leaves the menu script behind.
+    if [[ -e "$bin" ]] && grep -aqF 'huzgnm/v2node' "$bin"; then return 1; fi
     if [[ -e "$menu" ]] && grep -qF 'huzgnm/v2node' "$menu"; then return 1; fi
-    [[ -e "$conf" || -e "$menu" || -e "$unit" || -e "$init" ]]
+    # An upstream build that serves the same panel gets replaced by ours.
+    if [[ -n "$host" && -f "$conf" ]] &&
+        grep -qF -e "\"$host\"" -e "\"$host/\"" -e "\"$API_KEY_ARG\"" "$conf"; then return 1; fi
+    [[ -e "$bin" || -e "$conf" || -e "$menu" || -e "$unit" || -e "$init" ]]
 }
 
 # Never touch another person's v2node: take the next free name instead.

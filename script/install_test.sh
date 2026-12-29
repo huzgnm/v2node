@@ -95,9 +95,8 @@ panel; expect v2node1
 put v2node1 huzgnm/v2node "$ours"; expect v2node1
 API_HOST_ARG=""; expect v2node1
 put v2node1 upstream "$theirs"; expect v2node2
-# Even when they use a build from this repository.
-reset; put v2node huzgnm/v2node "$theirs"; panel; expect v2node1
-# Our own machines keep the name.
+# Our own machines keep the name, even if the panel's address and key changed.
+reset; put v2node huzgnm/v2node "$theirs"; panel; expect v2node
 reset; put v2node huzgnm/v2node "$ours"; expect v2node
 panel; expect v2node
 reset; put v2node huzgnm/v2node "$other_domain"; panel; expect v2node

@@ -9,33 +9,18 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'code=$?; [[ $code == 0 ]] || journalctl -u v2node1 -n 30 --no-pager; kill $(jobs -p) 2>/dev/null; exit $code' EXIT
 
-# Their v2node.
-mkdir -p /usr/local/v2node /etc/v2node
-printf '#!/bin/sh\nexec sleep infinity\n' > /usr/local/v2node/v2node
-chmod +x /usr/local/v2node/v2node
-echo '{"Nodes":[{"ApiHost":"https://friend.test","NodeID":1,"ApiKey":"their-key"}]}' > /etc/v2node/config.json
-echo 'their menu' > /usr/bin/v2node
-printf '[Service]\nExecStart=/usr/local/v2node/v2node server\n' > /etc/systemd/system/v2node.service
-systemctl daemon-reload
-systemctl start v2node
-pid() { systemctl show "$1" -p MainPID --value; }
-theirs() {
-    pid v2node
-    cksum /usr/local/v2node/* /etc/v2node/* /usr/bin/v2node /etc/systemd/system/v2node.service
-}
-before=$(theirs)
-
-# Our panel. It asks for one restart, through the heartbeat.
+# Our panel, and theirs on 47300. Ours asks for one restart, through the heartbeat.
 cat > "$tmp/panel.py" <<'PY'
 import json, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+port = int(sys.argv[1])
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sent = False
 class Panel(BaseHTTPRequestHandler):
     def reply(self):
         global sent
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if "/config" in self.path:
-            body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": 47201,
+            body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": port + 1,
                     "base_config": {"push_interval": 60, "pull_interval": 60}}
         elif "/user" in self.path:
             body = {"users": []}
@@ -52,9 +37,24 @@ class Panel(BaseHTTPRequestHandler):
         self.wfile.write(data)
     do_GET = do_POST = reply
     def log_message(self, *args): pass
-HTTPServer(("127.0.0.1", 47200), Panel).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", port), Panel).serve_forever()
 PY
-python3 "$tmp/panel.py" &
+python3 "$tmp/panel.py" 47200 &
+python3 "$tmp/panel.py" 47300 &
+
+# Their v2node: the real one from upstream, serving their panel.
+curl -fsSL https://raw.githubusercontent.com/wyx2685/v2node/main/script/install.sh -o "$tmp/upstream.sh"
+bash "$tmp/upstream.sh" --api-host http://127.0.0.1:47300 --node-id 1 --api-key their-key > /dev/null
+pid() { systemctl show "$1" -p MainPID --value; }
+theirs() {
+    pid v2node
+    cksum /usr/local/v2node/* /etc/v2node/* /usr/bin/v2node /etc/systemd/system/v2node.service
+}
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+listening() { port_open 47201; }
+wait_for() { for _ in $(seq "$1"); do "${@:2}" && return 0; sleep 1; done; echo "timed out: ${*:2}" >&2; return 1; }
+wait_for 15 port_open 47301
+before=$(theirs)
 
 # The installer downloads this build instead of a release.
 mkdir "$tmp/pkg" "$tmp/bin"
@@ -64,6 +64,7 @@ echo data > "$tmp/pkg/geosite.dat"
 (cd "$tmp/pkg" && zip -q "$tmp/release.zip" ./*)
 cat > "$tmp/bin/curl" <<CURL
 #!/bin/bash
+if [[ "\$*" == *wyx2685/* ]]; then exec $(command -v curl) "\$@"; fi
 case "\$*" in
     *releases/latest*) echo '{"tag_name":"v0.4.19"}' ;;
     *.zip*) cp "$tmp/release.zip" "\${!#}" ;;
@@ -74,9 +75,6 @@ esac
 CURL
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH"
-
-listening() { (exec 3<>/dev/tcp/127.0.0.1/47201) 2>/dev/null; }
-wait_for() { for _ in $(seq "$1"); do "${@:2}" && return 0; sleep 1; done; echo "timed out: ${*:2}" >&2; return 1; }
 
 bash "$repo/script/install.sh" --api-host http://127.0.0.1:47200 --node-id 1 --api-key our-key --report-key k
 wait_for 10 listening
@@ -90,14 +88,24 @@ wait_for 50 restarted
 wait_for 10 listening
 [[ "$(theirs)" == "$before" ]]
 
-echo "== update from the menu, a second node, then uninstall"
+echo "== update from the menu, a second node"
 v2node1 update 0.4.19 > /dev/null
 [[ ! -e /usr/local/v2node2 ]]
 bash "$repo/script/install.sh" --api-host http://127.0.0.1:47200 --node-id 2 --api-key our-key > /dev/null
 [[ $(grep -c '"NodeID"' /etc/v2node1/config.json) == 2 && ! -e /usr/local/v2node2 ]]
 [[ "$(theirs)" == "$before" ]]
+
+echo "== they update their own"
+ours=$(pid v2node1; cksum /usr/local/v2node1/* /etc/v2node1/* /usr/bin/v2node1)
+bash "$tmp/upstream.sh" < /dev/null > /dev/null
+wait_for 15 port_open 47301
+[[ "$(pid v2node1; cksum /usr/local/v2node1/* /etc/v2node1/* /usr/bin/v2node1)" == "$ours" ]]
+before=$(theirs)
+
+echo "== uninstall ours"
 v2node1 uninstall <<< y > /dev/null
 [[ ! -e /usr/local/v2node1 && ! -e /etc/v2node1 && ! -e /etc/systemd/system/v2node1.service ]]
 if listening; then exit 1; fi
 [[ "$(theirs)" == "$before" ]]
+port_open 47301
 echo "side by side test passed"
