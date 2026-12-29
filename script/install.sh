@@ -41,11 +41,15 @@ API_KEY_ARG=""
 # Per-node key for the MosVPN heartbeat, handed over by the panel's install
 # command so the panel can tell which node is calling.
 REPORT_KEY_ARG=""
+# Service name. By default v2node, or v2node1, v2node2... when somebody else's
+# v2node already lives on this machine.
+NAME_ARG=""
+name=v2node
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --api-host|--node-id|--api-key|--report-key)
+            --api-host|--node-id|--api-key|--report-key|--name)
                 if [[ $# -lt 2 || "$2" == --* ]]; then
                     echo "Missing value for $1" >&2
                     exit 1
@@ -60,8 +64,10 @@ parse_args() {
                 API_KEY_ARG="$2"; shift 2 ;;
             --report-key)
                 REPORT_KEY_ARG="$2"; shift 2 ;;
+            --name)
+                NAME_ARG="$2"; shift 2 ;;
             -h|--help)
-                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--report-key KEY]"
+                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--report-key KEY] [--name v2node1]"
                 exit 0 ;;
             --*)
                 echo "未知参数: $1"; exit 1 ;;
@@ -79,6 +85,10 @@ parse_args() {
             echo "Provide --api-host, --api-key and a positive --node-id together" >&2
             exit 1
         fi
+    fi
+    if [[ -n "$NAME_ARG" && ! "$NAME_ARG" =~ ^v2node[0-9]*$ ]]; then
+        echo "--name must be v2node, v2node1, v2node2..." >&2
+        exit 1
     fi
 }
 
@@ -212,36 +222,84 @@ install_base() {
     fi
 }
 
+# Whether the v2node installed as $1 belongs to somebody else. When adding a
+# node, ours is the one that already serves the same panel. Otherwise ours is
+# the one that comes from this repository.
+foreign_instance() {
+    local bin="/usr/local/$1/v2node" conf="/etc/$1/config.json" menu="/usr/bin/$1"
+    local unit="/etc/systemd/system/$1.service" init="/etc/init.d/$1" host="${API_HOST_ARG%/}"
+    if [[ -n "$host" && -f "$conf" ]]; then
+        if grep -qF -e "\"$host\"" -e "\"$host/\"" -e "\"$API_KEY_ARG\"" "$conf"; then return 1; fi
+        if grep -qi '"ApiHost"' "$conf"; then return 0; fi
+    fi
+    if [[ -e "$bin" ]]; then
+        if grep -aqF 'huzgnm/v2node' "$bin"; then return 1; fi
+        return 0
+    fi
+    # Our uninstaller leaves only the menu script behind.
+    if [[ -e "$menu" ]] && grep -qF 'huzgnm/v2node' "$menu"; then return 1; fi
+    [[ -e "$conf" || -e "$menu" || -e "$unit" || -e "$init" ]]
+}
+
+# Never touch another person's v2node: take the next free name instead.
+choose_instance() {
+    local i
+    if [[ -n "$NAME_ARG" ]]; then
+        name="$NAME_ARG"
+        return 0
+    fi
+    for i in "" 1 2 3 4 5 6 7 8 9; do
+        name="v2node$i"
+        if ! foreign_instance "$name"; then
+            if [[ -n "$i" ]]; then
+                echo -e "${yellow}MosVPN: máy này đã có v2node của người khác, giữ nguyên. Bản của mình dùng tên ${name}.${plain}"
+            fi
+            return 0
+        fi
+    done
+    echo "No free name from v2node to v2node9, choose one with --name" >&2
+    return 1
+}
+
+# Older releases restart the service named "v2node" and read its config, so
+# they cannot run under another name.
+supports_name() {
+    local major minor patch
+    if [[ "$name" == v2node ]]; then return 0; fi
+    IFS=. read -r major minor patch <<< "${1#v}"
+    (( major > 0 || minor > 4 || (minor == 4 && patch >= 19) ))
+}
+
 # 0: running, 1: not running, 2: not installed
 check_status() {
-    [[ -f /usr/local/v2node/v2node ]] || return 2
+    [[ -f "/usr/local/$name/v2node" ]] || return 2
     if [[ "$release" == alpine ]]; then
-        service v2node status >/dev/null 2>&1 && return 0
+        service "$name" status >/dev/null 2>&1 && return 0
     else
-        systemctl is-active --quiet v2node && return 0
+        systemctl is-active --quiet "$name" && return 0
     fi
     return 1
 }
 
 generate_v2node_config() {
-    mkdir -p /etc/v2node || return 1
-    /usr/local/v2node/v2node node add --config /etc/v2node/config.json \
+    mkdir -p "/etc/$name" || return 1
+    "/usr/local/$name/v2node" node add --config "/etc/$name/config.json" \
         --api-host "$1" --node-id "$2" --api-key "$3" --report-key "${4:-}" || return 1
     restart_and_check
 }
 
 restart_and_check() {
     if [[ "$release" == alpine ]]; then
-        service v2node restart || return 1
+        service "$name" restart || return 1
     else
-        systemctl restart v2node || return 1
+        systemctl restart "$name" || return 1
     fi
     sleep 2
     if ! check_status; then
-        echo "v2node failed to start. Check v2node status and the config. Logging is off by default." >&2
+        echo "$name failed to start. Check $name status and the config. Logging is off by default." >&2
         return 1
     fi
-    echo "v2node started"
+    echo "$name started"
 }
 
 # Stage the download on the same filesystem as the executable. A failed
@@ -257,8 +315,12 @@ install_release() (
         echo "Could not determine a valid release version" >&2
         exit 1
     fi
-    mkdir -p /usr/local/v2node /etc/v2node || exit 1
-    stage=$(mktemp -d /usr/local/v2node/.install.XXXXXX) || exit 1
+    if ! supports_name "$tag"; then
+        echo "$tag cannot run as $name next to another v2node, v0.4.19 or later is needed" >&2
+        exit 1
+    fi
+    mkdir -p "/usr/local/$name" "/etc/$name" || exit 1
+    stage=$(mktemp -d "/usr/local/$name/.install.XXXXXX") || exit 1
     trap 'rm -rf -- "$stage"' EXIT
     url="https://github.com/huzgnm/v2node/releases/download/${tag}/v2node-linux-${arch}.zip"
     curl -fSL --retry 2 --max-time 300 "$url" -o "$stage/release.zip" || exit 1
@@ -270,22 +332,24 @@ install_release() (
     curl -fsSL --max-time 30 https://raw.githubusercontent.com/huzgnm/v2node/main/script/v2node.sh -o "$stage/menu" || exit 1
     [[ -s "$stage/menu" ]] && bash -n "$stage/menu" && chmod 755 "$stage/menu" || exit 1
     for file in geoip.dat geosite.dat; do
-        cp "$stage/$file" /etc/v2node/ || exit 1
-        mv -f "$stage/$file" /usr/local/v2node/ || exit 1
+        cp "$stage/$file" "/etc/$name/" || exit 1
+        mv -f "$stage/$file" "/usr/local/$name/" || exit 1
     done
-    mv -f "$stage/menu" /usr/bin/v2node || exit 1
-    mv -f "$stage/v2node" /usr/local/v2node/v2node || exit 1
+    mv -f "$stage/menu" "/usr/bin/$name" || exit 1
+    mv -f "$stage/v2node" "/usr/local/$name/v2node" || exit 1
 )
 
 # Keep operator changes and drop-ins on updates. Only migrate an exact
 # copy of the previous installer template to the quiet defaults.
 install_systemd_unit() (
-    local unit=/etc/systemd/system/v2node.service tmp
+    local unit="/etc/systemd/system/$name.service" args=server tmp
+    # Spell the config out, so no binary can fall back to the other v2node's.
+    if [[ "$name" != v2node ]]; then args="server --config /etc/$name/config.json"; fi
     tmp=$(mktemp "${unit}.XXXXXX") || exit 1
     trap 'rm -f -- "$tmp"' EXIT
-    cat > "$tmp" <<'EOF' || exit 1
+    cat > "$tmp" <<EOF || exit 1
 [Unit]
-Description=v2node Service
+Description=$name Service
 After=network.target nss-lookup.target
 Wants=network.target
 
@@ -297,8 +361,8 @@ LimitAS=infinity
 LimitRSS=infinity
 LimitCORE=infinity
 LimitNOFILE=999999
-WorkingDirectory=/usr/local/v2node/
-ExecStart=/usr/local/v2node/v2node server
+WorkingDirectory=/usr/local/$name/
+ExecStart=/usr/local/$name/v2node $args
 StandardOutput=null
 StandardError=journal
 Restart=always
@@ -318,35 +382,35 @@ install_v2node() {
     install_release "$1" || { echo "Failed to install v2node release" >&2; return 1; }
     enable_bbr
     if [[ x"${release}" == x"alpine" ]]; then
-        cat <<EOF > /etc/init.d/v2node || return 1
+        cat <<EOF > "/etc/init.d/$name" || return 1
 #!/sbin/openrc-run
 
-name="v2node"
-description="v2node"
+name="$name"
+description="$name"
 
-command="/usr/local/v2node/v2node"
-command_args="server"
+command="/usr/local/$name/v2node"
+command_args="server --config /etc/$name/config.json"
 command_user="root"
 
-pidfile="/run/v2node.pid"
+pidfile="/run/$name.pid"
 command_background="yes"
 
 depend() {
         need net
 }
 EOF
-        chmod +x /etc/init.d/v2node || return 1
-        rc-update add v2node default || return 1
+        chmod +x "/etc/init.d/$name" || return 1
+        rc-update add "$name" default || return 1
     else
         install_systemd_unit || return 1
         systemctl daemon-reload || return 1
-        systemctl enable v2node || return 1
+        systemctl enable "$name" || return 1
     fi
 
     local first_install=false
     if [[ -n "$API_HOST_ARG" ]]; then
         generate_v2node_config "$API_HOST_ARG" "$NODE_ID_ARG" "$API_KEY_ARG" "$REPORT_KEY_ARG" || return 1
-    elif [[ -f /etc/v2node/config.json ]]; then
+    elif [[ -f "/etc/$name/config.json" ]]; then
         restart_and_check || return 1
     else
         first_install=true
@@ -355,24 +419,24 @@ EOF
     echo "------------------------------------------"
     echo -e "管理脚本使用方法: "
     echo "------------------------------------------"
-    echo "v2node              - 显示管理菜单 (功能更多)"
-    echo "v2node start        - 启动 v2node"
-    echo "v2node stop         - 停止 v2node"
-    echo "v2node restart      - 重启 v2node"
-    echo "v2node status       - 查看 v2node 状态"
-    echo "v2node enable       - 设置 v2node 开机自启"
-    echo "v2node disable      - 取消 v2node 开机自启"
-    echo "v2node log          - 查看 v2node 日志"
-    echo "v2node generate     - 生成 v2node 配置文件"
-    echo "v2node update       - 更新 v2node"
-    echo "v2node update x.x.x - 更新 v2node 指定版本"
-    echo "v2node install      - 安装 v2node"
-    echo "v2node uninstall    - 卸载 v2node"
-    echo "v2node version      - 查看 v2node 版本"
+    echo "$name              - 显示管理菜单 (功能更多)"
+    echo "$name start        - 启动 v2node"
+    echo "$name stop         - 停止 v2node"
+    echo "$name restart      - 重启 v2node"
+    echo "$name status       - 查看 v2node 状态"
+    echo "$name enable       - 设置 v2node 开机自启"
+    echo "$name disable      - 取消 v2node 开机自启"
+    echo "$name log          - 查看 v2node 日志"
+    echo "$name generate     - 生成 v2node 配置文件"
+    echo "$name update       - 更新 v2node"
+    echo "$name update x.x.x - 更新 v2node 指定版本"
+    echo "$name install      - 安装 v2node"
+    echo "$name uninstall    - 卸载 v2node"
+    echo "$name version      - 查看 v2node 版本"
     echo "------------------------------------------"
 
     if [[ $first_install == true ]]; then
-        read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate
+        read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/$name/config.json？(y/n): " if_generate
         if [[ "$if_generate" =~ ^[Yy]$ ]]; then
             # 交互式收集参数，提供示例默认值
             read -rp "面板API地址[格式: https://example.com/]: " api_host
@@ -383,7 +447,7 @@ EOF
 
             generate_v2node_config "$api_host" "$node_id" "$api_key" || return 1
         else
-            echo "${green}已跳过自动生成配置。如需后续生成，可执行: v2node generate${plain}"
+            echo "${green}已跳过自动生成配置。如需后续生成，可执行: $name generate${plain}"
         fi
     fi
 }
@@ -416,4 +480,5 @@ enable_bbr() {
 parse_args "$@"
 echo -e "${green}开始安装${plain}"
 install_base || exit 1
+choose_instance || exit 1
 install_v2node "$VERSION_ARG"

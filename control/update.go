@@ -13,10 +13,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
+	"github.com/wyx2685/v2node/common/instance"
 	"github.com/wyx2685/v2node/conf"
 )
 
@@ -103,6 +105,16 @@ func resolveTag(ref string) (string, error) {
 	return payload.TagName, nil
 }
 
+// knowsInstances reports whether the release can run next to another v2node.
+// Older ones would restart the service named "v2node", which is not ours.
+func knowsInstances(tag string) bool {
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(tag, "v%d.%d.%d", &major, &minor, &patch); err != nil {
+		return false
+	}
+	return slices.Compare([]int{major, minor, patch}, []int{0, 4, 19}) >= 0
+}
+
 // Swapped out in tests.
 var (
 	executablePath = os.Executable
@@ -130,6 +142,9 @@ func selfUpdate(ref, configPath string) (string, error) {
 	}
 	if tag == "latest" || !refPattern.MatchString(tag) {
 		return "", fmt.Errorf("invalid_tag")
+	}
+	if instance.Name != instance.Default && !knowsInstances(tag) {
+		return "", fmt.Errorf("%s cannot run as %s, use v0.4.19 or later", tag, instance.Name)
 	}
 
 	target, err := executablePath()
@@ -276,10 +291,10 @@ func Restart() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if path, err := exec.LookPath("systemctl"); err == nil {
-		return exec.CommandContext(ctx, path, "--no-block", "restart", "v2node").Run()
+		return exec.CommandContext(ctx, path, "--no-block", "restart", instance.Name).Run()
 	}
 	if path, err := exec.LookPath("rc-service"); err == nil {
-		return exec.CommandContext(ctx, path, "v2node", "restart").Run()
+		return exec.CommandContext(ctx, path, instance.Name, "restart").Run()
 	}
 	log.Warn("control: no service manager found, exiting for supervisor restart")
 	os.Exit(0)
