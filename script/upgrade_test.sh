@@ -99,14 +99,22 @@ rm "$tmp/old"
 before=$(paths)
 echo "$before"
 check "installed $old"
-config=$(cksum /etc/v2node/config.json)
+settings() {
+    # v0.4.7 had no report key yet, the install command adds it.
+    if [[ $old == v0.4.7 ]]; then
+        python3 -c 'import json; c = json.load(open("/etc/v2node/config.json")); [n.pop("MosvpnKey", 0) for n in c["Nodes"]]; print(json.dumps(c))'
+    else
+        cksum /etc/v2node/config.json
+    fi
+}
+config=$(settings)
 
 if [[ $old == upstream ]]; then
     # Such a machine moves to our build with the panel's install command.
     ours http://127.0.0.1:47200 1 our-key
     ours http://127.0.0.1:47200 2 our-key
     nodes=2
-    config=$(cksum /etc/v2node/config.json)
+    config=$(settings)
 elif [[ $mode == release ]]; then
     # The Update button: the old agent downloads and installs by itself.
     echo "{\"id\":\"1\",\"type\":\"update\",\"ref\":\"$new\"}" > "$tmp/order"
@@ -132,10 +140,10 @@ v2node update "" < /dev/null > /dev/null
 check "update from the old menu"
 for i in 1 2 3; do v2node update "" < /dev/null > /dev/null; check "update from the new menu, $i"; done
 for i in 1 2 3; do systemctl restart v2node; check "restart $i"; done
-[[ "$(cksum /etc/v2node/config.json)" == "$config" ]]
+[[ "$(settings)" == "$config" ]]
 
 for i in 1 2 3; do ours http://127.0.0.1:47200 1 our-key; check "install command again, $i"; done
-[[ "$(cksum /etc/v2node/config.json)" == "$config" ]]
+[[ "$(settings)" == "$config" ]]
 ours http://localhost:47200 1 new-key
 check "the panel changed its address and key"
 ours http://localhost:47200 2 new-key
