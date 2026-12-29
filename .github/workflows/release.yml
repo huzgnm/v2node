@@ -37,6 +37,17 @@ jobs:
       - run: bash -n script/install.sh && bash -n script/v2node.sh
       - run: bash script/install_test.sh
 
+  side-by-side:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: GOEXPERIMENT=jsonv2 CGO_ENABLED=0 go build -o /tmp/v2node-ci .
+      - run: sudo CI=true bash script/side_by_side_test.sh /tmp/v2node-ci
+
   build:
     needs: test
     permissions:

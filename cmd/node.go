@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/wyx2685/v2node/common/instance"
 	"github.com/wyx2685/v2node/conf"
 )
 
@@ -35,7 +36,7 @@ var nodeAddCommand = cobra.Command{
 
 func init() {
 	f := nodeAddCommand.Flags()
-	f.StringVarP(&addConfigPath, "config", "c", "/etc/v2node/config.json", "config file path")
+	f.StringVarP(&addConfigPath, "config", "c", instance.ConfigDir()+"/config.json", "config file path")
 	f.StringVar(&addAPIHost, "api-host", "", "panel URL")
 	f.IntVar(&addNodeID, "node-id", 0, "node id")
 	f.StringVar(&addAPIKey, "api-key", "", "panel api key")

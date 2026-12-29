@@ -1,0 +1,62 @@
+name: Upgrade test
+
+on:
+  # Run with the tag of a prerelease before marking it as latest.
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Published tag to upgrade to
+        required: true
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "**/*.go"
+      - "script/*.sh"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/upgrade-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        if: github.event_name == 'pull_request'
+        with:
+          go-version-file: go.mod
+      - if: github.event_name == 'pull_request'
+        run: GOEXPERIMENT=jsonv2 CGO_ENABLED=0 go build -o v2node-ci .
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: v2node-ci
+          path: v2node-ci
+          retention-days: 1
+
+  upgrade:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [upstream, v0.4.7, v0.4.8, v0.4.9, v0.4.10, v0.4.11, v0.4.12, v0.4.13, v0.4.14, v0.4.15, v0.4.16, v0.4.17, v0.4.18]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: v2node-ci
+          path: /tmp/build
+      - if: github.event_name == 'pull_request'
+        run: |
+          chmod +x /tmp/build/v2node-ci
+          sudo CI=true bash script/upgrade_test.sh ${{ matrix.from }} build /tmp/build/v2node-ci
+      - if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: sudo CI=true bash script/upgrade_test.sh ${{ matrix.from }} release "$RELEASE"

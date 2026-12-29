@@ -17,6 +17,18 @@ The installer downloads a published release from `huzgnm/v2node`. Changes on
 Use the install command from the MosVPN panel for per-node reporting.
 Running it again merges by `NodeID` and preserves other nodes.
 
+### Sharing a machine with another v2node
+
+If the machine already has a v2node that was not installed from this
+repository and serves another panel, the installer leaves it alone and uses
+the next free name: `v2node1`, `v2node2` and so on. The name applies to
+the command, the service, `/usr/local/v2node1` and `/etc/v2node1`. Later
+installs for the same panel find that one again. Give the nodes ports that
+the other v2node does not use. This needs v0.4.19 or later.
+
+Add `--name v2node1` to pick the name, for example when the other v2node was
+also installed from this repository, or `--name v2node` to replace it.
+
 ## Logging on small VPS instances
 
 New configs and configs without a log section default to `"Level": "none"`

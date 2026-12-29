@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/wyx2685/v2node/common/instance"
 )
 
 func TestReconfigPreservesNodeSettings(t *testing.T) {
@@ -43,4 +45,34 @@ func TestUpdateRejectsEmptyBinary(t *testing.T) {
 		t.Fatal("empty binary accepted or original changed")
 	}
 	h.assertNoWorkFiles(t)
+}
+
+// A second v2node on the machine must restart itself, not its neighbour.
+func TestSecondInstanceStaysOnItsOwnService(t *testing.T) {
+	old := instance.Name
+	instance.Name = "v2node1"
+	t.Cleanup(func() { instance.Name = old })
+
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho \"$@\" > " + filepath.Join(dir, "called") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	if err := Restart(); err != nil {
+		t.Fatal(err)
+	}
+	called, _ := os.ReadFile(filepath.Join(dir, "called"))
+	if got := strings.TrimSpace(string(called)); got != "--no-block restart v2node1" {
+		t.Fatalf("systemctl %s", got)
+	}
+
+	for tag, want := range map[string]bool{"v0.4.18": false, "v0.3.99": false, "v0.4.19": true, "v0.4.100": true, "v1.0.0": true} {
+		if knowsInstances(tag) != want {
+			t.Errorf("%s: want %v", tag, want)
+		}
+	}
+	if _, err := selfUpdate("v0.4.18", ""); err == nil || !strings.Contains(err.Error(), "v0.4.19") {
+		t.Fatalf("downgrade to a release without this support: %v", err)
+	}
 }

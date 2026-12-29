@@ -7,6 +7,11 @@ plain='\033[0m'
 
 cur_dir=$(pwd)
 
+# The installer names this script after the service: v2node, or v2node1,
+# v2node2... next to somebody else's v2node.
+name=$(basename "$0")
+[[ "$name" =~ ^v2node[0-9]*$ ]] || name=v2node
+
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
@@ -111,7 +116,7 @@ run_installer() (
     installer=$(mktemp) || exit 1
     trap 'rm -f -- "$installer"' EXIT
     curl -fsSL --max-time 30 https://raw.githubusercontent.com/huzgnm/v2node/main/script/install.sh -o "$installer" || exit 1
-    [[ -s "$installer" ]] && bash -n "$installer" && bash "$installer" "$@"
+    [[ -s "$installer" ]] && bash -n "$installer" && bash "$installer" "$@" --name "$name"
 )
 
 install() {
@@ -126,12 +131,12 @@ update() {
         version=$2
     fi
     run_installer "$version" || return 1
-    echo -e "${green}更新完成，请使用 v2node log 查看运行日志${plain}"
+    echo -e "${green}更新完成，请使用 $name log 查看运行日志${plain}"
 }
 
 config() {
     echo "v2node在修改配置后会自动尝试重启"
-    vi /etc/v2node/config.json
+    vi "/etc/$name/config.json"
     sleep 2
     restart
     check_status
@@ -161,21 +166,21 @@ uninstall() {
         return 0
     fi
     if [[ x"${release}" == x"alpine" ]]; then
-        service v2node stop
-        rc-update del v2node
-        rm /etc/init.d/v2node -f
+        service "$name" stop
+        rc-update del "$name"
+        rm -f "/etc/init.d/$name"
     else
-        systemctl stop v2node
-        systemctl disable v2node
-        rm /etc/systemd/system/v2node.service -f
+        systemctl stop "$name"
+        systemctl disable "$name"
+        rm -f "/etc/systemd/system/$name.service"
         systemctl daemon-reload
         systemctl reset-failed
     fi
-    rm /etc/v2node/ -rf
-    rm /usr/local/v2node/ -rf
+    rm -rf "/etc/$name/"
+    rm -rf "/usr/local/$name/"
 
     echo ""
-    echo -e "卸载成功，如果你想删除此脚本，则退出脚本后运行 ${green}rm /usr/bin/v2node -f${plain} 进行删除"
+    echo -e "卸载成功，如果你想删除此脚本，则退出脚本后运行 ${green}rm /usr/bin/$name -f${plain} 进行删除"
     echo ""
 
     if [[ $# == 0 ]]; then
@@ -190,16 +195,16 @@ start() {
         echo -e "${green}v2node已运行，无需再次启动，如需重启请选择重启${plain}"
     else
         if [[ x"${release}" == x"alpine" ]]; then
-            service v2node start
+            service "$name" start
         else
-            systemctl start v2node
+            systemctl start "$name"
         fi
         sleep 2
         check_status
         if [[ $? == 0 ]]; then
-            echo -e "${green}v2node 启动成功，请使用 v2node log 查看运行日志${plain}"
+            echo -e "${green}v2node 启动成功，请使用 $name log 查看运行日志${plain}"
         else
-            echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
+            echo -e "${red}v2node可能启动失败，请稍后使用 $name log 查看日志信息${plain}"
         fi
     fi
 
@@ -210,9 +215,9 @@ start() {
 
 stop() {
     if [[ x"${release}" == x"alpine" ]]; then
-        service v2node stop
+        service "$name" stop
     else
-        systemctl stop v2node
+        systemctl stop "$name"
     fi
     sleep 2
     check_status
@@ -229,16 +234,16 @@ stop() {
 
 restart() {
     if [[ x"${release}" == x"alpine" ]]; then
-        service v2node restart
+        service "$name" restart
     else
-        systemctl restart v2node
+        systemctl restart "$name"
     fi
     sleep 2
     check_status
     if [[ $? == 0 ]]; then
-        echo -e "${green}v2node 重启成功，请使用 v2node log 查看运行日志${plain}"
+        echo -e "${green}v2node 重启成功，请使用 $name log 查看运行日志${plain}"
     else
-        echo -e "${red}v2node可能启动失败，请稍后使用 v2node log 查看日志信息${plain}"
+        echo -e "${red}v2node可能启动失败，请稍后使用 $name log 查看日志信息${plain}"
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -247,9 +252,9 @@ restart() {
 
 status() {
     if [[ x"${release}" == x"alpine" ]]; then
-        service v2node status
+        service "$name" status
     else
-        systemctl status v2node --no-pager -l
+        systemctl status "$name" --no-pager -l
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -258,9 +263,9 @@ status() {
 
 enable() {
     if [[ x"${release}" == x"alpine" ]]; then
-        rc-update add v2node
+        rc-update add "$name"
     else
-        systemctl enable v2node
+        systemctl enable "$name"
     fi
     if [[ $? == 0 ]]; then
         echo -e "${green}v2node 设置开机自启成功${plain}"
@@ -275,9 +280,9 @@ enable() {
 
 disable() {
     if [[ x"${release}" == x"alpine" ]]; then
-        rc-update del v2node
+        rc-update del "$name"
     else
-        systemctl disable v2node
+        systemctl disable "$name"
     fi
     if [[ $? == 0 ]]; then
         echo -e "${green}v2node 取消开机自启成功${plain}"
@@ -294,10 +299,10 @@ show_log() {
     if [[ x"${release}" == x"alpine" ]]; then
         echo -e "${red}alpine系统暂不支持日志查看${plain}\n" && exit 1
     else
-        if [[ $(systemctl show v2node.service -p StandardOutput --value) == null && $(systemctl show v2node.service -p StandardError --value) == null ]]; then
+        if [[ $(systemctl show $name.service -p StandardOutput --value) == null && $(systemctl show $name.service -p StandardError --value) == null ]]; then
             echo "Journal output is disabled. See README for temporary logging or check v2node status."
         else
-            journalctl -u v2node.service -e --no-pager -f
+            journalctl -u $name.service -e --no-pager -f
         fi
     fi
     if [[ $# == 0 ]]; then
@@ -307,34 +312,34 @@ show_log() {
 
 update_shell() (
     local tmp
-    tmp=$(mktemp /usr/bin/.v2node.XXXXXX) || exit 1
+    tmp=$(mktemp "/usr/bin/.$name.XXXXXX") || exit 1
     trap 'rm -f -- "$tmp"' EXIT
     curl -fsSL --max-time 30 https://raw.githubusercontent.com/huzgnm/v2node/main/script/v2node.sh -o "$tmp" || exit 1
-    [[ -s "$tmp" ]] && bash -n "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" /usr/bin/v2node || exit 1
+    [[ -s "$tmp" ]] && bash -n "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "/usr/bin/$name" || exit 1
     echo -e "${green}升级脚本成功，请重新运行脚本${plain}"
 )
 
 # 0: running, 1: not running, 2: not installed
 check_status() {
-    [[ -f /usr/local/v2node/v2node ]] || return 2
+    [[ -f "/usr/local/$name/v2node" ]] || return 2
     if [[ "$release" == alpine ]]; then
-        service v2node status >/dev/null 2>&1 && return 0
+        service "$name" status >/dev/null 2>&1 && return 0
     else
-        systemctl is-active --quiet v2node && return 0
+        systemctl is-active --quiet "$name" && return 0
     fi
     return 1
 }
 
 check_enabled() {
     if [[ x"${release}" == x"alpine" ]]; then
-        temp=$(rc-update show | grep v2node)
+        temp=$(rc-update show | grep -w "$name")
         if [[ x"${temp}" == x"" ]]; then
             return 1
         else
             return 0
         fi
     else
-        temp=$(systemctl is-enabled v2node)
+        temp=$(systemctl is-enabled "$name")
         if [[ x"${temp}" == x"enabled" ]]; then
             return 0
         else
@@ -398,7 +403,7 @@ show_enable_status() {
 
 show_v2node_version() {
     echo -n "v2node 版本："
-    /usr/local/v2node/v2node version
+    "/usr/local/$name/v2node" version
     echo ""
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -406,24 +411,24 @@ show_v2node_version() {
 }
 
 generate_v2node_config() {
-    mkdir -p /etc/v2node || return 1
-    /usr/local/v2node/v2node node add --config /etc/v2node/config.json \
+    mkdir -p "/etc/$name" || return 1
+    "/usr/local/$name/v2node" node add --config "/etc/$name/config.json" \
         --api-host "$1" --node-id "$2" --api-key "$3" --report-key "${4:-}" || return 1
     restart_and_check
 }
 
 restart_and_check() {
     if [[ "$release" == alpine ]]; then
-        service v2node restart || return 1
+        service "$name" restart || return 1
     else
-        systemctl restart v2node || return 1
+        systemctl restart "$name" || return 1
     fi
     sleep 2
     if ! check_status; then
-        echo "v2node failed to start. Check v2node status and the config. Logging is off by default." >&2
+        echo "$name failed to start. Check $name status and the config. Logging is off by default." >&2
         return 1
     fi
-    echo "v2node started"
+    echo "$name started"
 }
 
 generate_config_file() {
@@ -458,21 +463,21 @@ open_ports() {
 show_usage() {
     echo "v2node 管理脚本使用方法: "
     echo "------------------------------------------"
-    echo "v2node              - 显示管理菜单 (功能更多)"
-    echo "v2node start        - 启动 v2node"
-    echo "v2node stop         - 停止 v2node"
-    echo "v2node restart      - 重启 v2node"
-    echo "v2node status       - 查看 v2node 状态"
-    echo "v2node enable       - 设置 v2node 开机自启"
-    echo "v2node disable      - 取消 v2node 开机自启"
-    echo "v2node log          - 查看 v2node 日志"
-    echo "v2node x25519       - 生成 x25519 密钥"
-    echo "v2node generate     - 生成 v2node 配置文件"
-    echo "v2node update       - 更新 v2node"
-    echo "v2node update x.x.x - 安装 v2node 指定版本"
-    echo "v2node install      - 安装 v2node"
-    echo "v2node uninstall    - 卸载 v2node"
-    echo "v2node version      - 查看 v2node 版本"
+    echo "$name              - 显示管理菜单 (功能更多)"
+    echo "$name start        - 启动 v2node"
+    echo "$name stop         - 停止 v2node"
+    echo "$name restart      - 重启 v2node"
+    echo "$name status       - 查看 v2node 状态"
+    echo "$name enable       - 设置 v2node 开机自启"
+    echo "$name disable      - 取消 v2node 开机自启"
+    echo "$name log          - 查看 v2node 日志"
+    echo "$name x25519       - 生成 x25519 密钥"
+    echo "$name generate     - 生成 v2node 配置文件"
+    echo "$name update       - 更新 v2node"
+    echo "$name update x.x.x - 安装 v2node 指定版本"
+    echo "$name install      - 安装 v2node"
+    echo "$name uninstall    - 卸载 v2node"
+    echo "$name version      - 查看 v2node 版本"
     echo "------------------------------------------"
 }
 
