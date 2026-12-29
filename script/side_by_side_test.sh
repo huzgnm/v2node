@@ -7,7 +7,7 @@ for path in /usr/local/v2node /etc/v2node /usr/bin/v2node; do [[ ! -e $path ]]; 
 binary=$(realpath "$1")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
-trap 'code=$?; [[ $code == 0 ]] || journalctl -u v2node1 -n 30 --no-pager; kill $(jobs -p) 2>/dev/null; exit $code' EXIT
+trap 'code=$?; [[ $code == 0 ]] || journalctl -u v2node -u v2node1 -n 40 --no-pager; kill $(jobs -p) 2>/dev/null; exit $code' EXIT
 
 # Our panel, and theirs on 47300. Ours asks for one restart, through the heartbeat.
 cat > "$tmp/panel.py" <<'PY'
@@ -23,7 +23,7 @@ class Panel(BaseHTTPRequestHandler):
             body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": port + 1,
                     "base_config": {"push_interval": 60, "pull_interval": 60}}
         elif "/user" in self.path:
-            body = {"users": []}
+            body = {"users": [{"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "speed_limit": 0, "device_limit": 0}]}
         elif "/node/stats" in self.path and not sent:
             sent = True
             body = {"commands": [{"id": "1", "type": "restart"}]}

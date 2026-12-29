@@ -29,7 +29,7 @@ class Panel(BaseHTTPRequestHandler):
             body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": 47200 + node,
                     "base_config": {"push_interval": 60, "pull_interval": 60}}
         elif "/user" in self.path:
-            body = {"users": []}
+            body = {"users": [{"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "speed_limit": 0, "device_limit": 0}]}
         elif "/node/stats" in self.path and node == 1 and os.path.exists(order):
             body = {"commands": [json.load(open(order))]}
             os.remove(order)
@@ -70,7 +70,7 @@ CURL
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH"
 
-listening() { (exec 3<>/dev/tcp/127.0.0.1/47201) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/47202) 2>/dev/null; }
+listening() { for id in $(seq $nodes); do (exec 3<>"/dev/tcp/127.0.0.1/4720$id") 2>/dev/null || return 1; done; }
 wait_for() { for _ in $(seq "$1"); do "${@:2}" && return 0; sleep 1; done; echo "timed out: ${*:2}" >&2; return 1; }
 check() {
     wait_for 15 listening
@@ -78,7 +78,7 @@ check() {
     [[ -z $(find /usr/local/v2node /etc/v2node -name '.*') ]]
     [[ $(pgrep -xc v2node) == 1 ]]
     [[ $(systemctl show v2node -p NRestarts --value) == 0 ]]
-    [[ $(grep -c '"NodeID"' /etc/v2node/config.json) == 2 ]]
+    [[ $(grep -c '"NodeID"' /etc/v2node/config.json) == "$nodes" ]]
     echo "ok: $1"
 }
 
@@ -89,7 +89,9 @@ source=huzgnm/v2node version=$old key=(--report-key k)
 if [[ $old == upstream ]]; then source=wyx2685/v2node version="" key=(); fi
 if [[ $old == v0.4.7 ]]; then key=(); fi
 curl -fsSL "https://raw.githubusercontent.com/$source/main/script/install.sh" -o "$tmp/install-old.sh"
-for id in 1 2; do
+# The upstream installer only takes one node.
+if [[ $old == upstream ]]; then nodes=1; else nodes=2; fi
+for id in $(seq $nodes); do
     bash "$tmp/install-old.sh" $version --api-host http://127.0.0.1:47200 --node-id $id --api-key our-key "${key[@]}" > /dev/null
 done
 rm "$tmp/old"
@@ -103,6 +105,7 @@ if [[ $old == upstream ]]; then
     # Such a machine moves to our build with the panel's install command.
     ours http://127.0.0.1:47200 1 our-key
     ours http://127.0.0.1:47200 2 our-key
+    nodes=2
     config=$(cksum /etc/v2node/config.json)
 elif [[ $mode == release ]]; then
     # The Update button: the old agent downloads and installs by itself.
