@@ -15,6 +15,8 @@ export tmp
 trap 'code=$?; [[ $code == 0 ]] || { paths; journalctl -u v2node -n 30 --no-pager; }; kill $(jobs -p) 2>/dev/null; exit $code' EXIT
 paths() { find / \( -path /proc -o -path /sys -o -path /home -o -path "$tmp" -o -path /var/lib/systemd -o -path /tmp -o -path /root \) -prune -o -name '*v2node*' -print | sort; }
 
+# Ports stay below 32768: Linux hands out the ones above to outgoing
+# connections, and a restarting node may find its port taken for a minute.
 cat > "$tmp/panel.py" <<'PY'
 import json, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +28,7 @@ class Panel(BaseHTTPRequestHandler):
         body = {}
         order = os.environ["tmp"] + "/order"
         if "/config" in self.path:
-            body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": 47200 + node,
+            body = {"protocol": "vless", "network": "tcp", "listen_ip": "127.0.0.1", "server_port": 17200 + node,
                     "base_config": {"push_interval": 60, "pull_interval": 60}}
         elif "/user" in self.path:
             body = {"users": [{"id": 1, "uuid": "11111111-1111-4111-8111-111111111111", "speed_limit": 0, "device_limit": 0}]}
@@ -41,7 +43,7 @@ class Panel(BaseHTTPRequestHandler):
         self.wfile.write(data)
     do_GET = do_POST = reply
     def log_message(self, *args): pass
-ThreadingHTTPServer(("127.0.0.1", 47200), Panel).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", 17200), Panel).serve_forever()
 PY
 python3 "$tmp/panel.py" &
 
@@ -70,7 +72,7 @@ CURL
 chmod +x "$tmp/bin/curl"
 export PATH="$tmp/bin:$PATH"
 
-listening() { for id in $(seq $nodes); do (exec 3<>"/dev/tcp/127.0.0.1/4720$id") 2>/dev/null || return 1; done; }
+listening() { for id in $(seq $nodes); do (exec 3<>"/dev/tcp/127.0.0.1/1720$id") 2>/dev/null || return 1; done; }
 wait_for() { for _ in $(seq "$1"); do "${@:2}" && return 0; sleep 1; done; echo "timed out: ${*:2}" >&2; return 1; }
 check() {
     wait_for 15 listening
@@ -92,7 +94,7 @@ curl -fsSL "https://raw.githubusercontent.com/$source/main/script/install.sh" -o
 # The upstream installer only takes one node.
 if [[ $old == upstream ]]; then nodes=1; else nodes=2; fi
 for id in $(seq $nodes); do
-    bash "$tmp/install-old.sh" $version --api-host http://127.0.0.1:47200 --node-id $id --api-key our-key "${key[@]}" > /dev/null
+    bash "$tmp/install-old.sh" $version --api-host http://127.0.0.1:17200 --node-id $id --api-key our-key "${key[@]}" > /dev/null
 done
 rm "$tmp/old"
 /usr/local/v2node/v2node version | grep -F "$version"
@@ -111,8 +113,8 @@ config=$(settings)
 
 if [[ $old == upstream ]]; then
     # Such a machine moves to our build with the panel's install command.
-    ours http://127.0.0.1:47200 1 our-key
-    ours http://127.0.0.1:47200 2 our-key
+    ours http://127.0.0.1:17200 1 our-key
+    ours http://127.0.0.1:17200 2 our-key
     nodes=2
     config=$(settings)
 elif [[ $mode == release ]]; then
@@ -142,18 +144,18 @@ for i in 1 2 3; do v2node update "" < /dev/null > /dev/null; check "update from 
 for i in 1 2 3; do systemctl restart v2node; check "restart $i"; done
 [[ "$(settings)" == "$config" ]]
 
-for i in 1 2 3; do ours http://127.0.0.1:47200 1 our-key; check "install command again, $i"; done
-echo | script -qec "bash $repo/script/install.sh --api-host http://127.0.0.1:47200 --node-id 1 --api-key our-key --report-key k" /dev/null > /dev/null
+for i in 1 2 3; do ours http://127.0.0.1:17200 1 our-key; check "install command again, $i"; done
+echo | script -qec "bash $repo/script/install.sh --api-host http://127.0.0.1:17200 --node-id 1 --api-key our-key --report-key k" /dev/null > /dev/null
 check "install command by hand, Enter at the question"
 [[ "$(settings)" == "$config" ]]
-ours http://localhost:47200 1 new-key
+ours http://localhost:17200 1 new-key
 check "the panel changed its address and key"
-ours http://localhost:47200 2 new-key
+ours http://localhost:17200 2 new-key
 check "the same for node 2"
 grep -aqF huzgnm/v2node /usr/local/v2node/v2node
 grep -qF huzgnm/v2node /usr/bin/v2node
 v2node uninstall <<< y > /dev/null
-ours http://127.0.0.1:47200 1 our-key
-ours http://127.0.0.1:47200 2 our-key
+ours http://127.0.0.1:17200 1 our-key
+ours http://127.0.0.1:17200 2 our-key
 check "uninstall and install again"
 echo "upgrade test from $old passed"
