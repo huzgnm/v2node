@@ -7,10 +7,10 @@ plain='\033[0m'
 
 cur_dir=$(pwd)
 
-# The installer names this script after the service: v2node, or v2node1,
-# v2node2... next to somebody else's v2node.
+# The installer names this script after the service: v2node, v2node1 or
+# v2node-hido when there are several on one machine.
 name=$(basename "$0")
-[[ "$name" =~ ^v2node[0-9]*$ ]] || name=v2node
+[[ "$name" =~ ^v2node([0-9]*|-[a-z0-9-]+)$ ]] || name=v2node
 
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
@@ -332,7 +332,7 @@ check_status() {
 
 check_enabled() {
     if [[ x"${release}" == x"alpine" ]]; then
-        temp=$(rc-update show | grep -w "$name")
+        temp=$(rc-update show | awk -v n="$name" '$1 == n')
         if [[ x"${temp}" == x"" ]]; then
             return 1
         else

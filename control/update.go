@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -105,14 +106,26 @@ func resolveTag(ref string) (string, error) {
 	return payload.TagName, nil
 }
 
-// knowsInstances reports whether the release can run next to another v2node.
-// Older ones would restart the service named "v2node", which is not ours.
-func knowsInstances(tag string) bool {
+// firstRelease is the oldest 0.4 patch release that can run under this
+// process's name. Older ones would restart the service named "v2node", which
+// is not ours.
+func firstRelease() int {
+	switch {
+	case instance.Name == instance.Default:
+		return 0
+	case strings.HasPrefix(instance.Name, instance.Default+"-"):
+		return 20
+	default:
+		return 19
+	}
+}
+
+func knowsInstance(tag string) bool {
 	var major, minor, patch int
 	if _, err := fmt.Sscanf(tag, "v%d.%d.%d", &major, &minor, &patch); err != nil {
 		return false
 	}
-	return slices.Compare([]int{major, minor, patch}, []int{0, 4, 19}) >= 0
+	return slices.Compare([]int{major, minor, patch}, []int{0, 4, firstRelease()}) >= 0
 }
 
 // Swapped out in tests.
@@ -143,8 +156,8 @@ func selfUpdate(ref, configPath string) (string, error) {
 	if tag == "latest" || !refPattern.MatchString(tag) {
 		return "", fmt.Errorf("invalid_tag")
 	}
-	if instance.Name != instance.Default && !knowsInstances(tag) {
-		return "", fmt.Errorf("%s cannot run as %s, use v0.4.19 or later", tag, instance.Name)
+	if instance.Name != instance.Default && !knowsInstance(tag) {
+		return "", fmt.Errorf("%s cannot run as %s, use v0.4.%d or later", tag, instance.Name, firstRelease())
 	}
 
 	target, err := executablePath()

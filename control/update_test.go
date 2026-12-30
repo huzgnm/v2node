@@ -68,11 +68,15 @@ func TestSecondInstanceStaysOnItsOwnService(t *testing.T) {
 	}
 
 	for tag, want := range map[string]bool{"v0.4.18": false, "v0.3.99": false, "v0.4.19": true, "v0.4.100": true, "v1.0.0": true} {
-		if knowsInstances(tag) != want {
+		if knowsInstance(tag) != want {
 			t.Errorf("%s: want %v", tag, want)
 		}
 	}
 	if _, err := selfUpdate("v0.4.18", ""); err == nil || !strings.Contains(err.Error(), "v0.4.19") {
 		t.Fatalf("downgrade to a release without this support: %v", err)
+	}
+	instance.Name = "v2node-hido"
+	if knowsInstance("v0.4.19") || !knowsInstance("v0.4.20") {
+		t.Error("a chosen name needs v0.4.20")
 	}
 }

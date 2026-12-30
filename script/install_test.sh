@@ -108,14 +108,48 @@ reset; mkdir "$root/etc/v2node"; echo "$theirs" > "$root/etc/v2node/config.json"
 reset; put v2node upstream "$theirs"
 (parse_args --name v2node; choose_instance; [[ $name == v2node ]])
 (parse_args --name v2node7; choose_instance; [[ $name == v2node7 ]])
-for bad in nginx ../v2node 'v2node 1' v2node1/; do
+(parse_args --name Hido; choose_instance; [[ $name == v2node-hido ]])
+(parse_args --name 3; choose_instance; [[ $name == v2node3 ]])
+for bad in ../v2node 'v2node 1' v2node1/ v2nodehido v2node- a--b -a 'a;b' 'mở' "$(printf 'a\nb')" abcdefghijklmnopqrstuvwxyz; do
     if (parse_args --name "$bad") 2>/dev/null; then echo "accepted $bad" >&2; exit 1; fi
 done
 
+# Several panels on one machine. Later installs find the one of their panel.
+reset; put v2node huzgnm/v2node "$theirs"; put v2node-hido huzgnm/v2node "$ours"; panel; expect v2node-hido
+reset; put v2node upstream "$theirs"; put v2node-hido huzgnm/v2node "$ours"; panel; expect v2node-hido
+API_HOST_ARG=https://panel; expect v2node1
+
+# The question. Answers come from a pipe here, so pretend it is a terminal.
+picks() { # answers, wanted name
+    name=""
+    choose_instance >/dev/null
+    ask_name <<< "$1" >"$root/asked" 2>&1 || name=none
+    [[ "$name" == "$2" ]] || { echo "line ${BASH_LINENO[0]}: got $name, want $2" >&2; cat "$root/asked" >&2; exit 1; }
+}
+green=""
+reset; panel; interactive() { false; }; picks hido v2node
+interactive() { true; }
+picks "" v2node; picks hido v2node-hido; picks 2 v2node2; picks V2NODE-Hido v2node-hido
+picks $'a b\nmở\nhido' v2node-hido
+put v2node huzgnm/v2node "$ours"; picks "" v2node; picks hido v2node-hido
+# Another panel never shares a v2node on a plain Enter.
+put v2node huzgnm/v2node "$theirs"; NODE_ID_ARG=1
+picks "" none; picks $'\nhido' v2node-hido; picks v2node v2node
+grep -q 'thay mất node cũ' "$root/asked"
+# The panel only moved to another domain.
+put v2node huzgnm/v2node "$other_domain"; picks "" v2node
+# Somebody else's cannot be picked.
+put v2node upstream "$theirs"; picks "" v2node1; picks $'v2node\nhido' v2node-hido
+# Updates have no panel arguments and are never asked.
+API_HOST_ARG=""; put v2node huzgnm/v2node "$ours"; picks hido v2node
+API_HOST_ARG=https://panel.test; NAME_ARG=v2node; picks hido v2node
+
+reset; put v2node upstream "$theirs"
 panel; choose_instance >/dev/null
 before=$(cd "$root" && find etc usr -type f -exec cksum {} + | sort)
 for old in v0.4.18 v0.3.99; do if supports_name $old; then exit 1; fi; done
 for new in v0.4.19 v0.4.100 v0.5.0 v1.0.0; do supports_name $new; done
+(name=v2node-hido; if supports_name v0.4.19; then exit 1; fi; supports_name v0.4.20)
 install_release "1.2.3"
 install_systemd_unit
 [[ -x "$root/usr/local/v2node1/v2node" && -x "$root/usr/bin/v2node1" && -f "$root/etc/v2node1/geoip.dat" ]]

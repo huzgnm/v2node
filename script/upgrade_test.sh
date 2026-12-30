@@ -8,7 +8,7 @@
 set -euo pipefail
 [[ "${CI:-}" == true && $EUID == 0 ]] || { echo "CI only" >&2; exit 1; }
 old=$1 mode=$2 new=$3
-if [[ $mode == build ]]; then tag=v0.4.19; else tag=$new; fi
+if [[ $mode == build ]]; then tag=v0.4.20; else tag=$new; fi
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 export tmp
@@ -143,6 +143,8 @@ for i in 1 2 3; do systemctl restart v2node; check "restart $i"; done
 [[ "$(settings)" == "$config" ]]
 
 for i in 1 2 3; do ours http://127.0.0.1:47200 1 our-key; check "install command again, $i"; done
+echo | script -qec "bash $repo/script/install.sh --api-host http://127.0.0.1:47200 --node-id 1 --api-key our-key --report-key k" /dev/null > /dev/null
+check "install command by hand, Enter at the question"
 [[ "$(settings)" == "$config" ]]
 ours http://localhost:47200 1 new-key
 check "the panel changed its address and key"
