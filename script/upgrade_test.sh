@@ -88,7 +88,7 @@ ours() { bash "$repo/script/install.sh" --api-host "$1" --node-id "$2" --api-key
 
 touch "$tmp/old"
 source=huzgnm/v2node version=$old key=(--report-key k)
-if [[ $old == upstream ]]; then source=wyx2685/v2node version="" key=(); fi
+if [[ $old == upstream ]]; then source=wyx2685/v2node version=v0.4.8 key=(); fi
 if [[ $old == v0.4.7 ]]; then key=(); fi
 curl -fsSL "https://raw.githubusercontent.com/$source/main/script/install.sh" -o "$tmp/install-old.sh"
 # The upstream installer only takes one node.

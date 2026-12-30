@@ -46,7 +46,9 @@ python3 "$tmp/panel.py" 17300 &
 
 # Their v2node: the real one from upstream, serving their panel.
 curl -fsSL https://raw.githubusercontent.com/wyx2685/v2node/main/script/install.sh -o "$tmp/upstream.sh"
-bash "$tmp/upstream.sh" --api-host http://127.0.0.1:17300 --node-id 1 --api-key their-key > /dev/null
+# With a version, so it does not depend on the GitHub API and its rate limit.
+upstream() { bash "$tmp/upstream.sh" v0.4.8 "$@" < /dev/null > "$tmp/upstream.log" 2>&1 || { cat "$tmp/upstream.log"; return 1; }; }
+upstream --api-host http://127.0.0.1:17300 --node-id 1 --api-key their-key
 pid() { systemctl show "$1" -p MainPID --value; }
 theirs() {
     pid v2node
@@ -99,7 +101,7 @@ bash "$repo/script/install.sh" --api-host http://127.0.0.1:17200 --node-id 2 --a
 
 echo "== they update their own"
 ours=$(pid v2node1; cksum /usr/local/v2node1/* /etc/v2node1/* /usr/bin/v2node1)
-bash "$tmp/upstream.sh" < /dev/null > /dev/null
+upstream
 wait_for 15 port_open 17301
 [[ "$(pid v2node1; cksum /usr/local/v2node1/* /etc/v2node1/* /usr/bin/v2node1)" == "$ours" ]]
 before=$(theirs)
