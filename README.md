@@ -17,7 +17,15 @@ The installer downloads a published release from `huzgnm/v2node`. Changes on
 Use the install command from the MosVPN panel for per-node reporting.
 Running it again merges by `NodeID` and preserves other nodes.
 
-### Sharing a machine with another v2node
+### Several v2node on one machine
+
+The install command asks for a name when it runs in a terminal. Type `hido`
+to get a separate `v2node-hido` with its own command, service,
+`/usr/local/v2node-hido` and `/etc/v2node-hido`, or press Enter for the
+suggested one. Use one name per panel: a single v2node tells its nodes apart
+by ID only, so two panels with the same node ID would replace each other.
+Nodes on one machine need different ports. `--name hido` skips the question.
+Updates never ask. Chosen names need v0.4.20 or later.
 
 If the machine already has a v2node that was not installed from this
 repository and serves another panel, the installer leaves it alone and uses
@@ -26,8 +34,7 @@ the command, the service, `/usr/local/v2node1` and `/etc/v2node1`. Later
 installs for the same panel find that one again. Give the nodes ports that
 the other v2node does not use. This needs v0.4.19 or later.
 
-Add `--name v2node1` to pick the name, for example when the other v2node was
-also installed from this repository, or `--name v2node` to replace it.
+Add `--name v2node` to replace the other one.
 
 ## Logging on small VPS instances
 

@@ -42,9 +42,21 @@ API_KEY_ARG=""
 # command so the panel can tell which node is calling.
 REPORT_KEY_ARG=""
 # Service name. By default v2node, or v2node1, v2node2... when somebody else's
-# v2node already lives on this machine.
+# v2node already lives on this machine. The operator can pick another one, to
+# keep several panels apart on one machine.
 NAME_ARG=""
 name=v2node
+
+# hido -> v2node-hido, 2 -> v2node2. The fixed start keeps the command and the
+# service from replacing other software. Fails on anything else.
+normalize_name() (
+    LC_ALL=C
+    n=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    if [[ "$n" =~ ^[0-9]+$ ]]; then n="v2node$n"; fi
+    if [[ -n "$n" && "$n" != v2node* ]]; then n="v2node-$n"; fi
+    [[ ${#n} -le 32 && "$n" =~ ^v2node([0-9]*|-[a-z0-9]+(-[a-z0-9]+)*)$ ]] || exit 1
+    echo "$n"
+)
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -67,7 +79,7 @@ parse_args() {
             --name)
                 NAME_ARG="$2"; shift 2 ;;
             -h|--help)
-                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--report-key KEY] [--name v2node1]"
+                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--report-key KEY] [--name hido]"
                 exit 0 ;;
             --*)
                 echo "未知参数: $1"; exit 1 ;;
@@ -86,8 +98,8 @@ parse_args() {
             exit 1
         fi
     fi
-    if [[ -n "$NAME_ARG" && ! "$NAME_ARG" =~ ^v2node[0-9]*$ ]]; then
-        echo "--name must be v2node, v2node1, v2node2..." >&2
+    if [[ -n "$NAME_ARG" ]] && ! NAME_ARG=$(normalize_name "$NAME_ARG"); then
+        echo "--name takes letters without accents, digits and dashes, for example hido" >&2
         exit 1
     fi
 }
@@ -237,6 +249,25 @@ foreign_instance() {
     [[ -e "$bin" || -e "$conf" || -e "$menu" || -e "$unit" || -e "$init" ]]
 }
 
+# Every v2node on this machine, ours or not.
+installed_names() {
+    local path n
+    for path in /etc/v2node*/config.json /usr/local/v2node*/v2node; do
+        n=$(basename "$(dirname "$path")")
+        if [[ -e "$path" && "$(normalize_name "$n")" == "$n" ]]; then echo "$n"; fi
+    done | sort -u
+}
+
+panels_of() {
+    grep -oE '"ApiHost"[[:space:]]*:[[:space:]]*"[^"]*"' "/etc/$1/config.json" 2>/dev/null |
+        sed -E 's/.*"([^"]*)"$/\1/; s#/$##' | sort -u | tr '\n' ' '
+}
+
+serves_panel() {
+    local host="${API_HOST_ARG%/}"
+    [[ -n "$host" && " $(panels_of "$1")" == *" $host "* ]]
+}
+
 # Never touch another person's v2node: take the next free name instead.
 choose_instance() {
     local i
@@ -244,6 +275,12 @@ choose_instance() {
         name="$NAME_ARG"
         return 0
     fi
+    for i in $(installed_names); do
+        if serves_panel "$i" && ! foreign_instance "$i"; then
+            name="$i"
+            return 0
+        fi
+    done
     for i in "" 1 2 3 4 5 6 7 8 9; do
         name="v2node$i"
         if ! foreign_instance "$name"; then
@@ -257,13 +294,60 @@ choose_instance() {
     return 1
 }
 
-# Older releases restart the service named "v2node" and read its config, so
-# they cannot run under another name.
+interactive() { [[ -t 0 ]]; }
+
+# Let the operator pick the name when a node is added by hand. Updates and
+# scripts never get here, they keep the name choose_instance found.
+ask_name() {
+    local i answer picked default="$name" panels
+    if [[ -n "$NAME_ARG" || -z "$API_HOST_ARG" ]] || ! interactive; then return 0; fi
+    echo
+    for i in $(installed_names); do
+        if foreign_instance "$i"; then
+            echo "  $i: của người khác"
+        else
+            echo "  $i: $(panels_of "$i")"
+        fi
+    done
+    panels=$(panels_of "$name")
+    if [[ -n "$panels" ]] && ! serves_panel "$name" && ! grep -qF -- "\"$API_KEY_ARG\"" "/etc/$name/config.json"; then
+        # One v2node tells its nodes apart by ID only, so sharing it between
+        # panels can replace a node. Never do that on a plain Enter.
+        default=""
+        echo -e "${yellow}MosVPN: $name đang chạy panel khác. Gõ tên mới để cài riêng.${plain}"
+        echo -e "${yellow}Gõ $name thì node này vào chung, trùng ID $NODE_ID_ARG là thay mất node cũ.${plain}"
+    fi
+    echo "Đặt tên cho v2node này, ví dụ gõ hido thì thư mục là /usr/local/v2node-hido"
+    while true; do
+        read -rp "Tên${default:+ (Enter = $default)}: " answer || { echo "No name given" >&2; return 1; }
+        answer="${answer:-$default}"
+        if ! picked=$(normalize_name "$answer"); then
+            echo "Chỉ dùng chữ không dấu, số và dấu gạch ngang."
+        elif foreign_instance "$picked"; then
+            echo "$picked là của người khác, chọn tên khác."
+        else
+            name="$picked"
+            echo -e "${green}MosVPN: dùng tên ${name}.${plain}"
+            return 0
+        fi
+    done
+}
+
+# The first release that can run as $name. Older ones restart the service named
+# "v2node" and read its config.
+first_release() {
+    case "$name" in
+        v2node) echo 0 ;;
+        v2node-*) echo 20 ;;
+        *) echo 19 ;;
+    esac
+}
+
 supports_name() {
     local major minor patch
     if [[ "$name" == v2node ]]; then return 0; fi
     IFS=. read -r major minor patch <<< "${1#v}"
-    (( major > 0 || minor > 4 || (minor == 4 && patch >= 19) ))
+    (( major > 0 || minor > 4 || (minor == 4 && patch >= $(first_release)) ))
 }
 
 # 0: running, 1: not running, 2: not installed
@@ -312,7 +396,7 @@ install_release() (
         exit 1
     fi
     if ! supports_name "$tag"; then
-        echo "$tag cannot run as $name next to another v2node, v0.4.19 or later is needed" >&2
+        echo "$tag cannot run as $name, v0.4.$(first_release) or later is needed" >&2
         exit 1
     fi
     mkdir -p "/usr/local/$name" "/etc/$name" || exit 1
@@ -477,4 +561,5 @@ parse_args "$@"
 echo -e "${green}开始安装${plain}"
 install_base || exit 1
 choose_instance || exit 1
+ask_name || exit 1
 install_v2node "$VERSION_ARG"
